@@ -54,7 +54,8 @@ pub struct Shared {
     pub limiter_enabled: AtomicBool,
     pub limiter_ceiling_db: AtomicF32,
     pub input_peak: AtomicF32,
-    pub output_peak: AtomicF32,
+    /// Output peaks of the routed channels (left, right; equal for mono).
+    pub output_peaks: [AtomicF32; 2],
     pub limiter_reduction_db: AtomicF32,
     pub underruns: AtomicU64,
     pub overruns: AtomicU64,
@@ -68,7 +69,7 @@ impl Shared {
             limiter_enabled: AtomicBool::new(limiter_enabled),
             limiter_ceiling_db: AtomicF32::new(limiter_ceiling_db),
             input_peak: AtomicF32::default(),
-            output_peak: AtomicF32::default(),
+            output_peaks: Default::default(),
             limiter_reduction_db: AtomicF32::default(),
             underruns: AtomicU64::new(0),
             overruns: AtomicU64::new(0),
@@ -220,7 +221,7 @@ impl Engine {
                 let target_gain = db_to_gain(sh.volume_db.load());
                 let limit = sh.limiter_enabled.load(Relaxed);
                 limiter.set_ceiling_db(sh.limiter_ceiling_db.load());
-                let mut peak = 0.0f32;
+                let mut peaks = [0.0f32; 2];
                 let mut underrun = false;
                 let mut buf = [0.0f32; MAX_ROUTE_CHANNELS];
 
@@ -238,9 +239,9 @@ impl Engine {
                     if limit {
                         limiter.process_frame(routed);
                     }
-                    for (o, s) in frame.iter_mut().zip(routed.iter()) {
+                    for (k, (o, s)) in frame.iter_mut().zip(routed.iter()).enumerate() {
                         *o = *s;
-                        peak = peak.max(s.abs());
+                        peaks[k] = peaks[k].max(s.abs());
                     }
                 }
 
@@ -248,7 +249,11 @@ impl Engine {
                     sh.underruns.fetch_add(1, Relaxed);
                     primed = false;
                 }
-                sh.output_peak.fetch_max(peak);
+                if route_channels == 1 {
+                    peaks[1] = peaks[0];
+                }
+                sh.output_peaks[0].fetch_max(peaks[0]);
+                sh.output_peaks[1].fetch_max(peaks[1]);
                 sh.limiter_reduction_db
                     .store(if limit { limiter.reduction_db() } else { 0.0 });
             },

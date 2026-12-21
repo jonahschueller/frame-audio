@@ -13,6 +13,19 @@ const RETRY_INTERVAL: Duration = Duration::from_secs(3);
 /// After a stream error, wait at least this long before restarting again.
 const ERROR_RESTART_INTERVAL: Duration = Duration::from_secs(1);
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StatusKind {
+    /// Monitoring is switched off.
+    #[default]
+    Off,
+    /// A route is running.
+    Live,
+    /// Monitoring is on but no route is configured yet.
+    Waiting,
+    /// Monitoring is on but the route could not start.
+    Error,
+}
+
 pub struct State {
     pub host: cpal::Host,
     pub config: Config,
@@ -63,6 +76,18 @@ impl State {
         self.engine.is_some()
     }
 
+    pub fn status_kind(&self) -> StatusKind {
+        if self.running() {
+            StatusKind::Live
+        } else if !self.config.enabled {
+            StatusKind::Off
+        } else if self.config.input_device.is_none() || self.config.output_device.is_none() {
+            StatusKind::Waiting
+        } else {
+            StatusKind::Error
+        }
+    }
+
     pub fn select_input(&mut self, index: usize) {
         let Some(dev) = self.devices.get(index) else { return };
         self.config.input_device = Some(dev.id.clone());
@@ -106,7 +131,7 @@ impl State {
             return;
         }
         let (Some(input), Some(output)) = (c.input_device.clone(), c.output_device.clone()) else {
-            self.status = "Choose an input and an output".into();
+            self.status = "Choose a source and an output".into();
             return;
         };
         let spec = RouteSpec {
@@ -116,8 +141,8 @@ impl State {
         };
         match Engine::start(&self.host, &spec, self.shared.clone()) {
             Ok(engine) => {
-                let buffer = engine.buffer_frames.map_or(String::new(), |b| format!(" · {b} frames"));
-                self.status = format!("Running · {} kHz{buffer}", engine.sample_rate as f32 / 1000.0);
+                let buffer = engine.buffer_frames.map_or(String::new(), |b| format!(" · {b} samples"));
+                self.status = format!("{} kHz{buffer}", engine.sample_rate as f32 / 1000.0);
                 self.engine = Some(engine);
             }
             Err(e) => self.status = format!("{e:#}"),
@@ -140,7 +165,7 @@ impl State {
             eprintln!("stream error, restarting: {err}");
             self.apply();
             if self.running() {
-                self.status = format!("{} (restarted after: {err})", self.status);
+                self.status = format!("{} · recovered from: {err}", self.status);
             }
             return true;
         }

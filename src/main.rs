@@ -1,6 +1,6 @@
 mod audio;
 mod config;
-mod menubar;
+mod ui;
 mod state;
 
 use std::time::{Duration, Instant};
@@ -49,7 +49,7 @@ enum Command {
 
 fn main() -> anyhow::Result<()> {
     match Cli::parse().command {
-        None => menubar::run(),
+        None => ui::run(),
         Some(Command::Devices) => list_devices(),
         Some(Command::Route { input, output, channels, volume_db, no_limiter, seconds }) => {
             route(&input, &output, &channels, volume_db, !no_limiter, seconds)
@@ -112,7 +112,7 @@ fn route(
         println!(
             "in {:>6.1} dBFS  out {:>6.1} dBFS  GR {:>5.1} dB  underruns {}  overruns {}",
             gain_to_db(shared.input_peak.take()).max(-99.0),
-            gain_to_db(shared.output_peak.take()).max(-99.0),
+            gain_to_db(shared.output_peaks[0].take().max(shared.output_peaks[1].take())).max(-99.0),
             shared.limiter_reduction_db.load(),
             shared.underruns.load(std::sync::atomic::Ordering::Relaxed),
             shared.overruns.load(std::sync::atomic::Ordering::Relaxed),
