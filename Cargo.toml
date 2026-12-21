@@ -4,3 +4,13 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive"] }
+cpal = "0.18.2"
+dirs = "7.0.0"
+objc2 = "0.6.5"
+objc2-app-kit = "0.3.2"
+objc2-foundation = "0.3.2"
+rtrb = "0.4.1"
+serde = { version = "1.0.230", features = ["derive"] }
+toml = "1.2.3"
