@@ -123,6 +123,11 @@ impl State {
         self.controls.set_limiter_enabled(on);
     }
 
+    pub fn set_limiter_ceiling_db(&mut self, db: f32) {
+        self.config.limiter_ceiling_db = db;
+        self.controls.set_limiter_ceiling_db(db);
+    }
+
     /// Stops the current route and starts a new one if monitoring is on.
     pub fn apply(&mut self) {
         self.engine = None;

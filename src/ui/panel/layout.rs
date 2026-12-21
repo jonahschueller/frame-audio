@@ -1,7 +1,10 @@
 //! Where everything in the panel goes, computed once per model change.
 //!
-//! The panel is a vertical stack of sections. Each section is placed at the
-//! current `y` and advances it past itself.
+//! The panel shows the signal chain as a column of stage cards
+//! (Source → Level → Limiter → Output) joined by links. The limiter stage is
+//! left out when the limiter is switched off in the settings.
+//!
+//! Each section is placed at the current `y` and advances it past itself.
 
 use objc2_foundation::{NSPoint, NSRect};
 
@@ -17,8 +20,13 @@ pub const PAD: f64 = 16.0;
 pub const MAX_DB: f32 = 6.0;
 
 const POWER_W: f64 = 92.0;
-const POWER_H: f64 = 26.0;
+const HEADER_H: f64 = 26.0;
 const CARD_PAD: f64 = 12.0;
+/// Content column inside a card.
+pub const INNER_X: f64 = PAD + CARD_PAD;
+pub const INNER_W: f64 = WIDTH - 2.0 * INNER_X;
+/// Vertical gap between chain stages, where the link is drawn.
+const LINK_H: f64 = 18.0;
 const DEVICE_ROW_H: f64 = 26.0;
 const CHIP_H: f64 = 24.0;
 const CHIP_GAP: f64 = 4.0;
@@ -28,9 +36,8 @@ const CHIP_LABEL_W: f64 = 48.0;
 const TRACK_H: f64 = 28.0;
 /// Inset of the dB scale from the track's ends.
 const TRACK_PAD: f64 = 10.0;
-const LIMITER_H: f64 = 52.0;
-/// Room for the native switch (about 52 pt wide on macOS 26+).
-const SWITCH_W: f64 = 52.0;
+/// Room for the gain reduction value next to its meter.
+const REDUCTION_VALUE_W: f64 = 56.0;
 const DETAIL_MAX_H: f64 = 48.0;
 
 /// Interactive areas.
@@ -41,6 +48,7 @@ pub enum Hit {
     Output,
     Chip(usize),
     Level,
+    Settings,
     Quit,
 }
 
@@ -48,9 +56,7 @@ pub enum Hit {
 pub struct Layout {
     pub height: f64,
     pub header: Header,
-    pub route: Route,
-    pub level: Level,
-    pub limiter: Limiter,
+    pub chain: Chain,
     pub footer: Footer,
 }
 
@@ -59,34 +65,18 @@ impl Layout {
         let mut y = PAD;
         let header = Header::place(&mut y);
         y += 12.0;
-        let route = Route::place(m, &mut y);
-        y += 20.0;
-        let level = Level::place(&mut y);
-        y += 20.0;
-        let limiter = Limiter::place(&mut y);
+        let chain = Chain::place(m, &mut y);
         y += 16.0;
         let footer = Footer::place(m.detail.as_deref(), &mut y);
         y += PAD - 2.0;
-        Self { height: y, header, route, level, limiter, footer }
+        Self { height: y, header, chain, footer }
     }
 
     pub fn hit(&self, p: NSPoint) -> Option<Hit> {
-        let r = &self.route;
         if t::contains(t::inset(self.header.power, -4.0, -4.0), p) {
-            Some(Hit::Power)
-        } else if t::contains(r.input_row, p) {
-            Some(Hit::Input)
-        } else if t::contains(r.output_row, p) {
-            Some(Hit::Output)
-        } else if let Some(chip) = r.chips.chips.iter().find(|c| t::contains(c.rect, p)) {
-            Some(Hit::Chip(chip.option))
-        } else if t::contains(t::inset(self.level.track, 0.0, -6.0), p) {
-            Some(Hit::Level)
-        } else if t::contains(self.footer.quit, p) {
-            Some(Hit::Quit)
-        } else {
-            None
+            return Some(Hit::Power);
         }
+        self.chain.hit(p).or_else(|| self.footer.hit(p))
     }
 }
 
@@ -99,56 +89,92 @@ pub struct Header {
 
 impl Header {
     fn place(y: &mut f64) -> Self {
-        let header = Self { title_y: *y, power: t::rect(WIDTH - PAD - POWER_W, *y, POWER_W, POWER_H) };
-        *y += POWER_H;
+        let header = Self { title_y: *y, power: t::rect(WIDTH - PAD - POWER_W, *y, POWER_W, HEADER_H) };
+        *y += HEADER_H;
         header
     }
 }
 
-/// The card with source device, channel chips and output device.
+// --- Chain ------------------------------------------------------------------
+
 #[derive(Default)]
-pub struct Route {
-    pub card: NSRect,
-    /// Content column inside the card.
-    pub inner_x: f64,
-    pub inner_w: f64,
-    pub source_label_y: f64,
-    pub input_row: NSRect,
-    pub input_meter: NSRect,
-    pub chips: ChipGrid,
-    pub divider_y: f64,
-    pub output_label_y: f64,
-    pub output_row: NSRect,
+pub struct Chain {
+    pub source: Source,
+    pub level: Level,
+    pub limiter: Option<Limiter>,
+    pub output: Output,
+    /// Gaps between stages (top and bottom y), in signal order.
+    pub links: Vec<(f64, f64)>,
 }
 
-impl Route {
+impl Chain {
+    fn place(m: &Model, y: &mut f64) -> Self {
+        let mut links = Vec::new();
+        let mut link = |y: &mut f64| {
+            links.push((*y, *y + LINK_H));
+            *y += LINK_H;
+        };
+        let source = Source::place(m, y);
+        link(y);
+        let level = Level::place(y);
+        link(y);
+        let limiter = m.limiter.then(|| {
+            let limiter = Limiter::place(y);
+            link(y);
+            limiter
+        });
+        let output = Output::place(y);
+        Self { source, level, limiter, output, links }
+    }
+
+    fn hit(&self, p: NSPoint) -> Option<Hit> {
+        if t::contains(self.source.device_row, p) {
+            Some(Hit::Input)
+        } else if let Some(chip) = self.source.chips.chips.iter().find(|c| t::contains(c.rect, p)) {
+            Some(Hit::Chip(chip.option))
+        } else if t::contains(t::inset(self.level.track, 0.0, -6.0), p) {
+            Some(Hit::Level)
+        } else if t::contains(self.output.device_row, p) {
+            Some(Hit::Output)
+        } else {
+            None
+        }
+    }
+}
+
+/// A card spanning the panel's content width.
+fn card(top: f64, bottom: f64) -> NSRect {
+    t::rect(PAD, top, WIDTH - 2.0 * PAD, bottom - top)
+}
+
+/// A clickable device name inside a card, with its baseline area at `y`.
+fn device_row(y: f64) -> NSRect {
+    t::rect(INNER_X - 6.0, y - 4.0, INNER_W + 12.0, DEVICE_ROW_H)
+}
+
+/// The source stage: device, input meter and channel chips.
+#[derive(Default)]
+pub struct Source {
+    pub card: NSRect,
+    pub label_y: f64,
+    pub device_row: NSRect,
+    pub meter: NSRect,
+    pub chips: ChipGrid,
+}
+
+impl Source {
     fn place(m: &Model, y: &mut f64) -> Self {
         let top = *y;
-        let inner_x = PAD + CARD_PAD;
-        let inner_w = WIDTH - 2.0 * (PAD + CARD_PAD);
-        let device_row = |y: f64| t::rect(inner_x - 6.0, y - 4.0, inner_w + 12.0, DEVICE_ROW_H);
-        let mut r = Self { inner_x, inner_w, ..Self::default() };
-
         *y += CARD_PAD;
-        r.source_label_y = *y;
+        let label_y = *y;
         *y += 20.0;
-        r.input_row = device_row(*y);
+        let device_row = device_row(*y);
         *y += DEVICE_ROW_H;
-        r.input_meter = t::rect(inner_x, *y, inner_w, 2.0);
+        let meter = t::rect(INNER_X, *y, INNER_W, 2.0);
         *y += 2.0 + 12.0;
-
-        r.chips = ChipGrid::place(&m.channel_options, inner_x, inner_w, y);
-        *y += 16.0;
-        r.divider_y = *y;
-        *y += 14.0;
-
-        r.output_label_y = *y;
-        *y += 20.0;
-        r.output_row = device_row(*y);
-        *y += 22.0 + CARD_PAD;
-
-        r.card = t::rect(PAD, top, WIDTH - 2.0 * PAD, *y - top);
-        r
+        let chips = ChipGrid::place(&m.channel_options, INNER_X, INNER_W, y);
+        *y += CARD_PAD + 2.0;
+        Self { card: card(top, *y), label_y, device_row, meter, chips }
     }
 }
 
@@ -231,10 +257,11 @@ fn chip_specs(options: &[Vec<u16>], span: usize, label: impl Fn(&[u16]) -> Strin
         .collect()
 }
 
-/// The level control: a track holding the output meters and the native
-/// slider knob, with a dB scale below.
+/// The level stage: a track holding the output meters and the native slider
+/// knob, with a dB scale below.
 #[derive(Default)]
 pub struct Level {
+    pub card: NSRect,
     pub label_y: f64,
     pub track: NSRect,
     pub scale_y: f64,
@@ -242,13 +269,15 @@ pub struct Level {
 
 impl Level {
     fn place(y: &mut f64) -> Self {
+        let top = *y;
+        *y += CARD_PAD;
         let label_y = *y;
-        *y += 24.0;
-        let track = t::rect(PAD, *y, WIDTH - 2.0 * PAD, TRACK_H);
+        *y += 22.0;
+        let track = t::rect(INNER_X - 4.0, *y, INNER_W + 8.0, TRACK_H);
         *y += TRACK_H + 6.0;
         let scale_y = *y;
-        *y += 13.0;
-        Self { label_y, track, scale_y }
+        *y += 13.0 + CARD_PAD - 2.0;
+        Self { card: card(top, *y), label_y, track, scale_y }
     }
 
     /// The x position of `db` on the track's scale.
@@ -258,30 +287,57 @@ impl Level {
     }
 }
 
-/// The limiter card: title, ceiling, gain reduction meter and switch.
+/// The limiter stage: label and ceiling, then the gain reduction meter
+/// with its value.
 #[derive(Default)]
 pub struct Limiter {
     pub card: NSRect,
-    pub switch: NSRect,
+    pub label_y: f64,
     pub reduction_bar: NSRect,
+    /// Baseline area of the reduction value, right-aligned to the card.
+    pub reduction_value_y: f64,
 }
 
 impl Limiter {
     fn place(y: &mut f64) -> Self {
-        let card = t::rect(PAD, *y, WIDTH - 2.0 * PAD, LIMITER_H);
-        let switch =
-            t::rect(card.origin.x + card.size.width - CARD_PAD - SWITCH_W, card.origin.y + 14.0, SWITCH_W, 24.0);
-        let bar_x = card.origin.x + 150.0;
-        let reduction_bar = t::rect(bar_x, card.origin.y + 32.0, switch.origin.x - 16.0 - bar_x, 3.0);
-        *y += LIMITER_H;
-        Self { card, switch, reduction_bar }
+        let top = *y;
+        *y += CARD_PAD;
+        let label_y = *y;
+        *y += 22.0;
+        let reduction_value_y = *y;
+        let reduction_bar = t::rect(INNER_X, *y + 6.0, INNER_W - REDUCTION_VALUE_W, 3.0);
+        *y += 14.0 + CARD_PAD;
+        Self { card: card(top, *y), label_y, reduction_bar, reduction_value_y }
     }
 }
 
-/// Status line, Quit, and an optional wrapped detail message.
+/// The output stage: the output device.
+#[derive(Default)]
+pub struct Output {
+    pub card: NSRect,
+    pub label_y: f64,
+    pub device_row: NSRect,
+}
+
+impl Output {
+    fn place(y: &mut f64) -> Self {
+        let top = *y;
+        *y += CARD_PAD;
+        let label_y = *y;
+        *y += 20.0;
+        let device_row = device_row(*y);
+        *y += 22.0 + CARD_PAD;
+        Self { card: card(top, *y), label_y, device_row }
+    }
+}
+
+// --- Footer -----------------------------------------------------------------
+
+/// Status line, the settings gear, Quit, and an optional wrapped detail.
 #[derive(Default)]
 pub struct Footer {
     pub y: f64,
+    pub settings: NSRect,
     pub quit: NSRect,
     pub detail: Option<NSRect>,
 }
@@ -293,6 +349,7 @@ impl Footer {
     fn place(detail: Option<&str>, y: &mut f64) -> Self {
         let top = *y;
         let quit = t::rect(WIDTH - PAD - 36.0, top - 3.0, 40.0, 20.0);
+        let settings = t::rect(quit.origin.x - 26.0, top - 3.0, 22.0, 20.0);
         *y += 15.0;
         let detail = detail.map(|text| {
             let w = WIDTH - PAD - Self::TEXT_X;
@@ -301,6 +358,16 @@ impl Footer {
             *y += 3.0 + h;
             rect
         });
-        Self { y: top, quit, detail }
+        Self { y: top, settings, quit, detail }
+    }
+
+    fn hit(&self, p: NSPoint) -> Option<Hit> {
+        if t::contains(self.settings, p) {
+            Some(Hit::Settings)
+        } else if t::contains(self.quit, p) {
+            Some(Hit::Quit)
+        } else {
+            None
+        }
     }
 }

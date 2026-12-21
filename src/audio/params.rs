@@ -68,6 +68,10 @@ impl MixControls {
     pub fn limiter_ceiling_db(&self) -> f32 {
         self.limiter_ceiling_db.load()
     }
+
+    pub fn set_limiter_ceiling_db(&self, db: f32) {
+        self.limiter_ceiling_db.store(db);
+    }
 }
 
 /// Levels and counters the audio callbacks publish for display.

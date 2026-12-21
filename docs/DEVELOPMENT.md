@@ -27,6 +27,7 @@ The app is ad-hoc signed and not notarized, so users must clear the quarantine f
 - `FRAME_AUDIO_SHOW_PANEL=1` opens the panel at launch.
 - `FRAME_AUDIO_SNAPSHOT=out.png` renders the panel to a PNG and quits.
 - `FRAME_AUDIO_DEMO=1` makes a snapshot show a live route with sample meter levels, without touching audio. `FRAME_AUDIO_DEMO_DETAIL=<text>` adds a footer detail line.
+- `FRAME_AUDIO_SNAPSHOT_SETTINGS=1` makes the snapshot show the settings window instead.
 - `FRAME_AUDIO_APPEARANCE=light|dark` forces an appearance.
 
 To keep your real settings untouched while testing, run with `HOME` pointed at a scratch directory.
@@ -47,7 +48,8 @@ UI (`src/ui/`):
 - `controller.rs`: connects the app state to the status item and panel, and runs the 30 Hz timer (meters, route recovery).
 - `window.rs`: the borderless Liquid Glass window and its placement under the status item.
 - `dismiss.rs`: closing on outside clicks and Escape.
-- `panel/`: the custom-drawn panel. `layout.rs` places its sections, `draw.rs` draws them, `meters.rs` animates the meters, and `controls.rs` holds the native slider and switch.
+- `panel/`: the custom-drawn panel showing the signal chain. `layout.rs` places the stages, `draw.rs` draws them, `meters.rs` animates the meters, and `controls.rs` holds the native level slider.
+- `settings.rs`: the settings window (limiter and its ceiling).
 - `theme.rs`: colors, type and drawing helpers.
 - `dev.rs`: the development environment variables above.
 

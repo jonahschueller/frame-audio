@@ -120,6 +120,16 @@ pub fn label() -> Attrs {
     attrs(&sans(12.0, Weight::Medium), &text_secondary(), 0.0)
 }
 
+/// Title of a row in a card, e.g. "Limiter".
+pub fn row_title() -> Attrs {
+    attrs(&sans(13.0, Weight::Medium), &text_primary(), 0.0)
+}
+
+/// The line under a row title.
+pub fn row_subtitle() -> Attrs {
+    attrs(&sans(12.0, Weight::Regular), &text_secondary(), 0.0)
+}
+
 pub fn measure(text: &str, a: &Attrs) -> NSSize {
     unsafe { NSString::from_str(text).sizeWithAttributes(Some(a)) }
 }
@@ -207,6 +217,16 @@ pub fn rect(x: f64, y: f64, w: f64, h: f64) -> NSRect {
 
 pub fn inset(r: NSRect, dx: f64, dy: f64) -> NSRect {
     rect(r.origin.x + dx, r.origin.y + dy, r.size.width - 2.0 * dx, r.size.height - 2.0 * dy)
+}
+
+/// A rect of `size`, right-aligned and vertically centered in `slot`.
+pub fn right_aligned(slot: NSRect, size: NSSize) -> NSRect {
+    rect(
+        slot.origin.x + slot.size.width - size.width,
+        slot.origin.y + (slot.size.height - size.height) / 2.0,
+        size.width,
+        size.height,
+    )
 }
 
 pub fn contains(r: NSRect, p: NSPoint) -> bool {

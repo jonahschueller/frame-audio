@@ -6,6 +6,7 @@ mod controller;
 mod dev;
 mod dismiss;
 mod panel;
+mod settings;
 mod theme;
 mod window;
 

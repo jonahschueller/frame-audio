@@ -5,7 +5,7 @@ use objc2_app_kit::{NSBezierPath, NSColor, NSLineCapStyle};
 use objc2_foundation::{NSPoint, NSRect};
 
 use super::Model;
-use super::layout::{self, ChipGrid, Footer, Hit, Layout, PAD, WIDTH};
+use super::layout::{self, Chain, ChipGrid, Footer, Hit, INNER_W, INNER_X, Layout, PAD, WIDTH};
 use super::meters::MeterDisplay;
 use crate::audio::dsp::MIN_DB;
 use crate::state::StatusKind;
@@ -18,6 +18,7 @@ const CLIP_DB: f32 = -1.0;
 /// Gain reduction that fills the limiter's meter.
 const REDUCTION_RANGE_DB: f32 = 12.0;
 const CARD_RADIUS: f64 = 12.0;
+const INNER_RIGHT: f64 = INNER_X + INNER_W;
 
 /// Everything one frame of the panel is drawn from.
 pub struct Scene<'a> {
@@ -30,9 +31,7 @@ pub struct Scene<'a> {
 impl Scene<'_> {
     pub fn draw(&self) {
         self.header();
-        self.route();
-        self.level();
-        self.limiter();
+        self.chain(&self.layout.chain);
         self.footer();
     }
 
@@ -40,50 +39,53 @@ impl Scene<'_> {
         self.hover == Some(hit)
     }
 
+    fn live(&self) -> bool {
+        self.model.status == StatusKind::Live
+    }
+
     fn header(&self) {
         let header = &self.layout.header;
-        let title = t::attrs(&t::sans(14.0, Weight::Semibold), &t::text_primary(), -0.2);
-        t::text("Frame Audio", PAD, header.title_y + 2.0, &title);
+        t::text("Frame Audio", PAD, header.title_y + 2.0, &title_attrs());
         let m = self.model;
         power_button(header.power, m.enabled, m.status, self.meters.output_level(), self.hovering(Hit::Power));
     }
 
-    // --- Route card ---------------------------------------------------------
+    // --- Chain --------------------------------------------------------------
 
-    fn route(&self) {
-        let (m, r) = (self.model, &self.layout.route);
-        t::surface_rect(r.card, CARD_RADIUS);
-        let right = r.inner_x + r.inner_w;
+    fn chain(&self, chain: &Chain) {
+        for &(top, bottom) in &chain.links {
+            link(top, bottom, self.live());
+        }
+        self.source(&chain.source);
+        self.level(&chain.level);
+        if let Some(limiter) = &chain.limiter {
+            self.limiter(limiter);
+        }
+        self.output(&chain.output);
+    }
 
-        t::text("Source", r.inner_x, r.source_label_y, &t::label());
+    fn source(&self, source: &layout::Source) {
+        let m = self.model;
+        t::surface_rect(source.card, CARD_RADIUS);
+        t::text("Source", INNER_X, source.label_y, &t::label());
         if m.input_name.is_some() && m.input_channels > 0 {
             let n = m.input_channels;
             let count = format!("{n} channel{}", if n == 1 { "" } else { "s" });
-            t::text_right(&count, right, r.source_label_y, &meta_attrs());
+            t::text_right(&count, INNER_RIGHT, source.label_y, &meta_attrs());
         }
         let hover = self.hovering(Hit::Input);
-        device_row(r.input_row, m.input_name.as_deref(), "Choose a source", &t::marker_source(), hover);
-        input_meter(r.input_meter, self.meters.input);
-
-        self.chips(&r.chips, r.inner_x);
-        connector(r.inner_x, r.inner_w, r.divider_y, m.status == StatusKind::Live);
-
-        t::text("Output", r.inner_x, r.output_label_y, &t::label());
-        if m.output_name.is_some() && m.output_channels > 0 {
-            let channels = if m.output_channels >= 2 { "Channels 1–2" } else { "Channel 1" };
-            t::text_right(channels, right, r.output_label_y, &meta_attrs());
-        }
-        let hover = self.hovering(Hit::Output);
-        device_row(r.output_row, m.output_name.as_deref(), "Choose an output", &t::marker_output(), hover);
+        device_row(source.device_row, m.input_name.as_deref(), "Choose a source", &t::marker_source(), hover);
+        input_meter(source.meter, self.meters.input);
+        self.chips(&source.chips);
     }
 
-    fn chips(&self, grid: &ChipGrid, x: f64) {
+    fn chips(&self, grid: &ChipGrid) {
         let caption = t::attrs(&t::sans(11.0, Weight::Regular), &t::text_tertiary(), 0.0);
         for (y, text) in &grid.row_labels {
-            t::text(text, x, y + 5.0, &caption);
+            t::text(text, INNER_X, y + 5.0, &caption);
         }
         if let Some(y) = grid.empty_y {
-            t::text("Choose a source to pick its channels", x, y, &meta_attrs());
+            t::text("Choose a source to pick its channels", INNER_X, y, &meta_attrs());
         }
         for chip in &grid.chips {
             let selected = self.model.selected_option == Some(chip.option);
@@ -91,15 +93,13 @@ impl Scene<'_> {
         }
     }
 
-    // --- Level --------------------------------------------------------------
-
-    fn level(&self) {
-        let level = &self.layout.level;
+    fn level(&self, level: &layout::Level) {
+        t::surface_rect(level.card, CARD_RADIUS);
         let db = self.model.volume_db;
-        t::text("Level", PAD, level.label_y, &t::label());
+        t::text("Level", INNER_X, level.label_y, &t::label());
         let value = if db <= MIN_DB { "Muted".to_owned() } else { format!("{} dB", fmt_db(db)) };
         let value_attrs = t::attrs(&t::digits(13.0, Weight::Medium), &t::text_primary(), 0.0);
-        t::text_right(&value, WIDTH - PAD, level.label_y - 1.0, &value_attrs);
+        t::text_right(&value, INNER_RIGHT, level.label_y - 1.0, &value_attrs);
 
         // The track holds the stereo output meters on the slider's dB scale;
         // the native slider draws the knob on top.
@@ -113,20 +113,24 @@ impl Scene<'_> {
         scale(level);
     }
 
-    // --- Limiter ------------------------------------------------------------
+    fn limiter(&self, limiter: &layout::Limiter) {
+        t::surface_rect(limiter.card, CARD_RADIUS);
+        t::text("Limiter", INNER_X, limiter.label_y, &t::label());
+        let ceiling = format!("Max output {}", fmt_db_short(self.model.ceiling_db));
+        t::text_right(&ceiling, INNER_RIGHT, limiter.label_y, &meta_attrs());
+        reduction_meter(limiter.reduction_bar, limiter.reduction_value_y, self.meters.reduction);
+    }
 
-    fn limiter(&self) {
-        let card = self.layout.limiter.card;
-        t::surface_rect(card, CARD_RADIUS);
-        let x = card.origin.x + 12.0;
-        let title = t::attrs(&t::sans(13.0, Weight::Medium), &t::text_primary(), 0.0);
-        t::text("Limiter", x, card.origin.y + 9.0, &title);
-        let ceiling = format!("Max output {} dB", fmt_db(self.model.ceiling_db).trim_end_matches(".0"));
-        let subtitle = t::attrs(&t::sans(12.0, Weight::Regular), &t::text_secondary(), 0.0);
-        t::text(&ceiling, x, card.origin.y + 27.0, &subtitle);
-
-        let reduction = if self.model.limiter { self.meters.reduction } else { 0.0 };
-        reduction_meter(self.layout.limiter.reduction_bar, card.origin.y + 11.0, reduction);
+    fn output(&self, output: &layout::Output) {
+        let m = self.model;
+        t::surface_rect(output.card, CARD_RADIUS);
+        t::text("Output", INNER_X, output.label_y, &t::label());
+        if m.output_name.is_some() && m.output_channels > 0 {
+            let channels = if m.output_channels >= 2 { "Channels 1–2" } else { "Channel 1" };
+            t::text_right(channels, INNER_RIGHT, output.label_y, &meta_attrs());
+        }
+        let hover = self.hovering(Hit::Output);
+        device_row(output.device_row, m.output_name.as_deref(), "Choose an output", &t::marker_output(), hover);
     }
 
     // --- Footer -------------------------------------------------------------
@@ -141,16 +145,31 @@ impl Scene<'_> {
         };
         t::fill(t::rect(PAD, footer.y + 4.5, 6.0, 6.0), 1.5, &marker);
         let status = t::attrs(&t::sans(12.0, Weight::Regular), &color, 0.0);
-        let text = t::fit(&m.status_text, WIDTH - 2.0 * PAD - 70.0, &status);
+        let text = t::fit(&m.status_text, footer.settings.origin.x - Footer::TEXT_X - 8.0, &status);
         t::text(&text, Footer::TEXT_X, footer.y, &status);
 
         if let (Some(rect), Some(detail)) = (footer.detail, &m.detail) {
             t::text_in(detail, rect, &detail_attrs());
         }
 
+        let gear = if self.hovering(Hit::Settings) { t::text_primary() } else { t::text_secondary() };
+        symbol_centered("gearshape", 12.5, &gear, footer.settings);
         let quit = if self.hovering(Hit::Quit) { t::text_primary() } else { t::text_secondary() };
         t::text_right("Quit", WIDTH - PAD, footer.y, &t::attrs(&t::sans(12.0, Weight::Medium), &quit, 0.0));
     }
+}
+
+fn title_attrs() -> t::Attrs {
+    t::attrs(&t::sans(14.0, Weight::Semibold), &t::text_primary(), -0.2)
+}
+
+/// Draws an SF Symbol centered in `r`.
+fn symbol_centered(name: &str, size: f64, color: &NSColor, r: NSRect) {
+    let Some(image) = t::symbol(name, None, size, color) else { return };
+    let s = image.size();
+    let x = r.origin.x + (r.size.width - s.width) / 2.0;
+    let y = r.origin.y + (r.size.height - s.height) / 2.0;
+    image.drawInRect(t::rect(x, y, s.width, s.height));
 }
 
 pub fn detail_attrs() -> t::Attrs {
@@ -171,6 +190,11 @@ fn fmt_db(db: f32) -> String {
     } else {
         "0.0".into()
     }
+}
+
+/// Like [`fmt_db`] with the unit, dropping a trailing ".0" ("−1 dB").
+pub fn fmt_db_short(db: f32) -> String {
+    format!("{} dB", fmt_db(db).trim_end_matches(".0"))
 }
 
 fn level_color(db: f32) -> objc2::rc::Retained<NSColor> {
@@ -280,19 +304,17 @@ fn chip_button(r: NSRect, label: &str, selected: bool, hovering: bool) {
     t::text_center(label, r, &t::attrs(&t::digits(12.0, weight), &text_color, 0.0));
 }
 
-/// The divider between source and output: a hairline with a small arrow,
+/// The link between two chain stages: a short line with an arrowhead,
 /// green while signal flows.
-fn connector(x: f64, w: f64, y: f64, live: bool) {
-    let cx = x + w / 2.0;
-    t::fill(t::rect(x, y, w / 2.0 - 12.0, 1.0), 0.0, &t::ring());
-    t::fill(t::rect(cx + 12.0, y, w / 2.0 - 12.0, 1.0), 0.0, &t::ring());
-    (if live { t::signal() } else { t::text_tertiary() }).setStroke();
+fn link(top: f64, bottom: f64, live: bool) {
+    let x = WIDTH / 2.0;
+    (if live { t::signal() } else { t::ink(0.3) }).setStroke();
     let p = NSBezierPath::bezierPath();
-    p.moveToPoint(NSPoint::new(cx, y - 4.5));
-    p.lineToPoint(NSPoint::new(cx, y + 5.0));
-    p.moveToPoint(NSPoint::new(cx - 3.5, y + 1.5));
-    p.lineToPoint(NSPoint::new(cx, y + 5.0));
-    p.lineToPoint(NSPoint::new(cx + 3.5, y + 1.5));
+    p.moveToPoint(NSPoint::new(x, top + 3.0));
+    p.lineToPoint(NSPoint::new(x, bottom - 3.5));
+    p.moveToPoint(NSPoint::new(x - 3.5, bottom - 7.0));
+    p.lineToPoint(NSPoint::new(x, bottom - 3.5));
+    p.lineToPoint(NSPoint::new(x + 3.5, bottom - 7.0));
     p.setLineWidth(1.4);
     p.setLineCapStyle(NSLineCapStyle::Round);
     p.stroke();
@@ -345,12 +367,11 @@ fn scale(level: &layout::Level) {
 }
 
 /// The limiter's gain reduction: a bar filling right to left, with the
-/// value above it while the limiter is working.
+/// value to its right while the limiter is working.
 fn reduction_meter(bar: NSRect, value_y: f64, reduction_db: f32) {
-    let active = reduction_db < -0.05;
-    if active {
+    if reduction_db < -0.05 {
         let a = t::attrs(&t::digits(11.0, Weight::Regular), &t::text_secondary(), 0.0);
-        t::text_right(&format!("{} dB", fmt_db(reduction_db)), bar.origin.x + bar.size.width, value_y, &a);
+        t::text_right(&format!("{} dB", fmt_db(reduction_db)), INNER_RIGHT, value_y, &a);
     }
     t::fill(bar, 1.5, &t::ink(0.07));
     let amount = (-reduction_db / REDUCTION_RANGE_DB).clamp(0.0, 1.0) as f64;

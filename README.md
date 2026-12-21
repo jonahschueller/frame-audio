@@ -46,7 +46,7 @@ To start Frame Audio when you log in, add it under **System Settings → General
 3. Choose an **Output** device.
 4. Press **Monitor**. The button changes to **Live** while audio is flowing. Hover over it and click to stop.
 
-Drag or scroll over the level to change the volume.
+The panel shows the signal chain from source to output. Drag or scroll over the level to change the volume. The gear next to **Quit** opens the settings, where you can switch the limiter off (which takes it out of the chain) or change its maximum output level.
 
 ## Good to know
 

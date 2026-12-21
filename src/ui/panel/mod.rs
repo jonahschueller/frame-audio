@@ -1,5 +1,5 @@
-//! The panel's content: one custom-drawn view with two native controls on
-//! top (the level knob and the limiter switch).
+//! The panel's content: the signal chain as one custom-drawn view, with a
+//! native slider knob for the level.
 //!
 //! It is laid out from a [`Model`] (what to show), animates meters fed by
 //! [`PanelView::push_levels`], and reports user input as [`Event`]s.
@@ -16,16 +16,14 @@ use std::rc::Rc;
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{AllocAnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
-use objc2_app_kit::{
-    NSBezierPath, NSControlStateValueOn, NSEvent, NSSlider, NSSwitch, NSTrackingArea, NSTrackingAreaOptions, NSView,
-};
+use objc2_app_kit::{NSBezierPath, NSEvent, NSSlider, NSTrackingArea, NSTrackingAreaOptions, NSView};
 use objc2_foundation::{NSPoint, NSRect, NSSize};
 
 use super::theme as t;
 use crate::audio::MeterReading;
 use crate::audio::dsp::MIN_DB;
 use crate::state::StatusKind;
-use controls::{Actions, NativeControls};
+use controls::LevelSlider;
 use draw::Scene;
 use layout::{Hit, Layout, MAX_DB};
 use meters::MeterDisplay;
@@ -58,7 +56,7 @@ pub enum Event {
     PickOutput(NSRect),
     SelectChannels(usize),
     Volume(f32),
-    SetLimiter(bool),
+    OpenSettings,
     Quit,
 }
 
@@ -70,7 +68,7 @@ pub struct PanelIvars {
     meters: RefCell<MeterDisplay>,
     hover: Cell<Option<Hit>>,
     handler: RefCell<Option<Handler>>,
-    controls: OnceCell<NativeControls>,
+    level_slider: OnceCell<LevelSlider>,
     /// Paint an opaque background (for PNG snapshots; the window normally
     /// supplies a translucent one).
     opaque: Cell<bool>,
@@ -102,11 +100,6 @@ define_class!(
         #[unsafe(method(levelChanged:))]
         fn level_changed(&self, sender: &NSSlider) {
             self.emit(Event::Volume(snap(sender.doubleValue() as f32)));
-        }
-
-        #[unsafe(method(limiterSwitched:))]
-        fn limiter_switched(&self, sender: &NSSwitch) {
-            self.emit(Event::SetLimiter(sender.state() == NSControlStateValueOn));
         }
 
         #[unsafe(method(mouseDown:))]
@@ -150,14 +143,13 @@ impl PanelView {
             meters: RefCell::new(MeterDisplay::default()),
             hover: Cell::new(None),
             handler: RefCell::new(None),
-            controls: OnceCell::new(),
+            level_slider: OnceCell::new(),
             opaque: Cell::new(false),
         });
         let this: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: t::rect(0.0, 0.0, WIDTH, 100.0)] };
         this.track_mouse();
-        let actions = Actions { level_changed: sel!(levelChanged:), limiter_switched: sel!(limiterSwitched:) };
-        let controls = NativeControls::new(mtm, &this, this.as_ref(), actions);
-        let _ = this.ivars().controls.set(controls);
+        let slider = LevelSlider::new(mtm, &this, this.as_ref(), sel!(levelChanged:));
+        let _ = this.ivars().level_slider.set(slider);
         this
     }
 
@@ -172,10 +164,9 @@ impl PanelView {
     /// Replaces the model, re-lays out, and resizes the view to fit.
     pub fn set_model(&self, model: Model) {
         let layout = Layout::new(&model);
-        if let Some(controls) = self.ivars().controls.get() {
-            controls.place(&layout);
-            controls.set_volume(model.volume_db);
-            controls.set_limiter(model.limiter);
+        if let Some(slider) = self.ivars().level_slider.get() {
+            slider.place(&layout.chain.level);
+            slider.set_value(model.volume_db);
         }
         let height = layout.height;
         *self.ivars().model.borrow_mut() = model;
@@ -193,8 +184,8 @@ impl PanelView {
 
     pub fn set_volume(&self, db: f32) {
         self.ivars().model.borrow_mut().volume_db = db;
-        if let Some(controls) = self.ivars().controls.get() {
-            controls.set_volume(db);
+        if let Some(slider) = self.ivars().level_slider.get() {
+            slider.set_value(db);
         }
         self.setNeedsDisplay(true);
     }
@@ -239,9 +230,10 @@ impl PanelView {
         let layout = self.ivars().layout.borrow();
         Some(match hit {
             Hit::Power => Event::TogglePower,
-            Hit::Input => Event::PickInput(layout.route.input_row),
-            Hit::Output => Event::PickOutput(layout.route.output_row),
+            Hit::Input => Event::PickInput(layout.chain.source.device_row),
+            Hit::Output => Event::PickOutput(layout.chain.output.device_row),
             Hit::Chip(option) => Event::SelectChannels(option),
+            Hit::Settings => Event::OpenSettings,
             Hit::Quit => Event::Quit,
             Hit::Level => return None,
         })

@@ -17,6 +17,7 @@ use objc2_foundation::{NSObject, NSObjectProtocol, NSPoint, NSRect, NSString, NS
 use super::dev::{self, DevOptions, SNAPSHOT_AFTER_TICKS};
 use super::dismiss::DismissMonitors;
 use super::panel::{Event, Model, PanelView};
+use super::settings::{SettingsEvent, SettingsModel, SettingsWindow};
 use super::window::PanelWindow;
 use crate::state::State;
 
@@ -29,6 +30,8 @@ pub struct Ivars {
     state: RefCell<State>,
     status_item: OnceCell<Retained<NSStatusItem>>,
     window: OnceCell<PanelWindow>,
+    /// Created when first opened.
+    settings: OnceCell<SettingsWindow>,
     /// Installed while the panel is open.
     monitors: RefCell<Option<DismissMonitors>>,
     /// Whether the status icon currently shows a running route.
@@ -91,6 +94,7 @@ impl Controller {
             state: RefCell::new(state),
             status_item: OnceCell::new(),
             window: OnceCell::new(),
+            settings: OnceCell::new(),
             monitors: RefCell::new(None),
             icon_running: Cell::new(None),
             was_active: Cell::new(false),
@@ -215,7 +219,7 @@ impl Controller {
         match event {
             Event::TogglePower => self.update(|s| s.config.enabled = !s.config.enabled, true),
             Event::SelectChannels(index) => self.update(|s| s.select_channels(index), true),
-            Event::SetLimiter(on) => self.update(|s| s.set_limiter(on), false),
+            Event::OpenSettings => self.open_settings(),
             Event::Volume(db) => {
                 self.ivars().state.borrow_mut().set_volume_db(db);
                 self.panel().set_volume(db);
@@ -226,6 +230,28 @@ impl Controller {
                 self.ivars().state.borrow().save();
                 NSApplication::sharedApplication(self.mtm()).terminate(None);
             }
+        }
+    }
+
+    /// Closes the panel and shows the settings window.
+    fn open_settings(&self) {
+        self.close();
+        let settings = self.ivars().settings.get_or_init(|| {
+            let weak = Weak::new(self);
+            SettingsWindow::new(self.mtm(), move |event| {
+                if let Some(controller) = weak.load() {
+                    controller.handle_settings(event);
+                }
+            })
+        });
+        settings.set_model(settings_model(&self.ivars().state.borrow()));
+        settings.show();
+    }
+
+    fn handle_settings(&self, event: SettingsEvent) {
+        match event {
+            SettingsEvent::SetLimiter(on) => self.update(|s| s.set_limiter(on), false),
+            SettingsEvent::SetCeiling(db) => self.update(|s| s.set_limiter_ceiling_db(db), false),
         }
     }
 
@@ -253,9 +279,12 @@ impl Controller {
 
     /// Pushes the current state into the panel and fits the window to it.
     fn sync(&self) {
-        let model = panel_model(&self.ivars().state.borrow());
-        self.panel().set_model(model);
+        let state = self.ivars().state.borrow();
+        self.panel().set_model(panel_model(&state));
         self.window().fit_to_panel();
+        if let Some(settings) = self.ivars().settings.get() {
+            settings.set_model(settings_model(&state));
+        }
     }
 
     // --- Timer --------------------------------------------------------------
@@ -302,7 +331,14 @@ impl Controller {
     fn take_snapshot(&self) {
         let dev = &self.ivars().dev;
         let Some(path) = &dev.snapshot else { return };
-        if let Err(e) = dev::write_snapshot(self.panel(), path, dev.demo) {
+        let result = if dev.snapshot_settings {
+            self.open_settings();
+            let settings = self.ivars().settings.get().expect("just opened");
+            dev::write_snapshot(settings.view(), path)
+        } else {
+            dev::write_panel_snapshot(self.panel(), path, dev.demo)
+        };
+        if let Err(e) = result {
             eprintln!("snapshot failed: {e:#}");
         }
         NSApplication::sharedApplication(self.mtm()).terminate(None);
@@ -386,4 +422,8 @@ fn panel_model(state: &State) -> Model {
         limiter: config.limiter_enabled,
         ceiling_db: config.limiter_ceiling_db,
     }
+}
+
+fn settings_model(state: &State) -> SettingsModel {
+    SettingsModel { limiter: state.config.limiter_enabled, ceiling_db: state.config.limiter_ceiling_db }
 }
