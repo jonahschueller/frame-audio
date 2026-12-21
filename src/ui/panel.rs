@@ -4,14 +4,15 @@
 //! fed by [`PanelView::push_levels`], and reports user input as [`Event`]s.
 //! Coordinates are flipped (origin top-left) so layout reads top to bottom.
 
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::rc::Rc;
 
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
-use objc2::{AllocAnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
+use objc2::{AllocAnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSBezierPath, NSColor, NSEvent, NSLineCapStyle, NSTrackingArea, NSTrackingAreaOptions, NSView,
+    NSBezierPath, NSColor, NSControlStateValueOff, NSControlStateValueOn, NSEvent, NSLineCapStyle,
+    NSSlider, NSSliderCell, NSSwitch, NSTrackingArea, NSTrackingAreaOptions, NSView,
 };
 use objc2_foundation::{NSPoint, NSRect, NSSize};
 
@@ -55,7 +56,8 @@ pub enum Event {
     PickOutput(NSRect),
     SelectChannels(usize),
     Volume(f32),
-    ToggleLimiter,
+    /// The native limiter switch changed.
+    SetLimiter(bool),
     Quit,
 }
 
@@ -66,7 +68,6 @@ enum Hit {
     Output,
     Chip(usize),
     Fader,
-    Limiter,
     Quit,
 }
 
@@ -215,8 +216,10 @@ fn layout(m: &Model) -> Layout {
     // Limiter.
     l.limiter_card = t::rect(PAD, y, WIDTH - 2.0 * PAD, 52.0);
     let lc = l.limiter_card;
-    l.toggle = t::rect(lc.origin.x + lc.size.width - 12.0 - 34.0, lc.origin.y + 16.0, 34.0, 20.0);
-    l.gr_bar = t::rect(lc.origin.x + 108.0, lc.origin.y + 32.0, 120.0, 3.0);
+    // Room for the native switch (about 52 pt wide on macOS 26+).
+    l.toggle = t::rect(lc.origin.x + lc.size.width - 12.0 - 52.0, lc.origin.y + 14.0, 52.0, 24.0);
+    let gr_x = lc.origin.x + 150.0;
+    l.gr_bar = t::rect(gr_x, lc.origin.y + 32.0, l.toggle.origin.x - 16.0 - gr_x, 3.0);
     y += 52.0 + 16.0;
 
     l.footer_y = y;
@@ -261,6 +264,20 @@ fn fmt_db(db: f32) -> String {
     }
 }
 
+define_class!(
+    /// Slider cell that draws only the native knob: the panel draws the
+    /// track itself, with the output meters inside it.
+    #[unsafe(super(NSSliderCell))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "FrameAudioKnobOnlySliderCell"]
+    struct KnobOnlySliderCell;
+
+    impl KnobOnlySliderCell {
+        #[unsafe(method(drawBarInside:flipped:))]
+        fn draw_bar_inside(&self, _rect: NSRect, _flipped: bool) {}
+    }
+);
+
 type Handler = Rc<dyn Fn(Event)>;
 
 pub struct PanelIvars {
@@ -270,6 +287,10 @@ pub struct PanelIvars {
     hover: Cell<Option<Hit>>,
     dragging: Cell<bool>,
     handler: RefCell<Option<Handler>>,
+    /// Native switch for the limiter, placed at `Layout::toggle`.
+    limiter_switch: OnceCell<Retained<NSSwitch>>,
+    /// Native slider (knob only) for the level, laid over `Layout::track`.
+    level_slider: OnceCell<Retained<NSSlider>>,
     /// Paint an opaque background (for PNG snapshots; the popover normally
     /// supplies its own translucent one).
     opaque: Cell<bool>,
@@ -298,6 +319,16 @@ define_class!(
             self.draw();
         }
 
+        #[unsafe(method(levelChanged:))]
+        fn level_changed(&self, sender: &NSSlider) {
+            self.emit(Event::Volume(snap(sender.doubleValue() as f32)));
+        }
+
+        #[unsafe(method(limiterSwitched:))]
+        fn limiter_switched(&self, sender: &NSSwitch) {
+            self.emit(Event::SetLimiter(sender.state() == NSControlStateValueOn));
+        }
+
         #[unsafe(method(mouseDown:))]
         fn mouse_down(&self, event: &NSEvent) {
             let p = self.point(event);
@@ -307,7 +338,6 @@ define_class!(
                 Hit::Input => Event::PickInput(self.ivars().layout.borrow().input_row),
                 Hit::Output => Event::PickOutput(self.ivars().layout.borrow().output_row),
                 Hit::Chip(i) => Event::SelectChannels(i),
-                Hit::Limiter => Event::ToggleLimiter,
                 Hit::Quit => Event::Quit,
                 Hit::Fader => {
                     let db = if event.clickCount() >= 2 {
@@ -377,6 +407,8 @@ impl PanelView {
             hover: Cell::new(None),
             dragging: Cell::new(false),
             handler: RefCell::new(None),
+            limiter_switch: OnceCell::new(),
+            level_slider: OnceCell::new(),
             opaque: Cell::new(false),
         });
         let this: Retained<Self> =
@@ -395,6 +427,27 @@ impl PanelView {
             )
         };
         this.addTrackingArea(&area);
+
+        let switch = NSSwitch::new(mtm);
+        unsafe {
+            switch.setTarget(Some(this.as_ref() as &AnyObject));
+            switch.setAction(Some(sel!(limiterSwitched:)));
+        }
+        this.addSubview(&switch);
+        let _ = this.ivars().limiter_switch.set(switch);
+
+        let cell: Retained<KnobOnlySliderCell> = unsafe { msg_send![KnobOnlySliderCell::alloc(mtm), init] };
+        let slider = NSSlider::new(mtm);
+        slider.setCell(Some(&cell));
+        slider.setMinValue(MIN_DB as f64);
+        slider.setMaxValue(MAX_DB as f64);
+        slider.setContinuous(true);
+        unsafe {
+            slider.setTarget(Some(this.as_ref() as &AnyObject));
+            slider.setAction(Some(sel!(levelChanged:)));
+        }
+        this.addSubview(&slider);
+        let _ = this.ivars().level_slider.set(slider);
         this
     }
 
@@ -410,6 +463,33 @@ impl PanelView {
     pub fn set_model(&self, model: Model) {
         let new_layout = layout(&model);
         let height = new_layout.height;
+        if let Some(switch) = self.ivars().limiter_switch.get() {
+            let size = switch.fittingSize();
+            let r = new_layout.toggle;
+            switch.setFrame(t::rect(
+                r.origin.x + r.size.width - size.width,
+                r.origin.y + (r.size.height - size.height) / 2.0,
+                size.width,
+                size.height,
+            ));
+            switch.setState(if model.limiter { NSControlStateValueOn } else { NSControlStateValueOff });
+        }
+        if let Some(slider) = self.ivars().level_slider.get() {
+            // Size the slider so its knob center travels exactly along the
+            // track's dB scale.
+            let track = new_layout.track;
+            let knob = slider.knobThickness();
+            let x0 = x_for_db(track, MIN_DB);
+            let x1 = x_for_db(track, MAX_DB);
+            let h = slider.fittingSize().height;
+            slider.setFrame(t::rect(
+                x0 - knob / 2.0,
+                track.origin.y + (track.size.height - h) / 2.0,
+                x1 - x0 + knob,
+                h,
+            ));
+            slider.setDoubleValue(model.volume_db as f64);
+        }
         *self.ivars().model.borrow_mut() = model;
         *self.ivars().layout.borrow_mut() = new_layout;
         if (self.frame().size.height - height).abs() > 0.5 {
@@ -429,6 +509,9 @@ impl PanelView {
 
     pub fn set_volume(&self, db: f32) {
         self.ivars().model.borrow_mut().volume_db = db;
+        if let Some(slider) = self.ivars().level_slider.get() {
+            slider.setDoubleValue(db as f64);
+        }
         self.setNeedsDisplay(true);
     }
 
@@ -500,9 +583,6 @@ impl PanelView {
         if t::contains(t::inset(l.track, 0.0, -6.0), p) {
             return Some(Hit::Fader);
         }
-        if t::contains(t::inset(l.toggle, -4.0, -4.0), p) {
-            return Some(Hit::Limiter);
-        }
         if t::contains(l.quit, p) {
             return Some(Hit::Quit);
         }
@@ -535,7 +615,7 @@ impl PanelView {
 
         self.draw_route(&m, &l, &meters, hover);
         self.draw_fader(&m, &l, &meters, hover);
-        self.draw_limiter(&m, &l, &meters, hover);
+        self.draw_limiter(&m, &l, &meters);
         self.draw_footer(&m, &l, hover);
     }
 
@@ -654,10 +734,7 @@ impl PanelView {
         t::fill(t::rect(x_unity - 0.5, track.origin.y + 4.0, 1.0, 3.0), 0.0, &t::ink(0.25));
         t::fill(t::rect(x_unity - 0.5, track.origin.y + track.size.height - 7.0, 1.0, 3.0), 0.0, &t::ink(0.25));
 
-        // Knob.
-        let kx = x_for_db(track, m.volume_db);
-        let knob = t::rect(kx - 3.0, track.origin.y - 4.0, 6.0, track.size.height + 8.0);
-        t::with_shadow(|| t::fill(knob, 3.0, &t::ink(0.95)));
+        // The knob is the native slider (see `place_controls`).
 
         // Scale.
         for db in SCALE_MARKS {
@@ -668,13 +745,13 @@ impl PanelView {
         }
     }
 
-    fn draw_limiter(&self, m: &Model, l: &Layout, meters: &Meters, hover: Option<Hit>) {
+    fn draw_limiter(&self, m: &Model, l: &Layout, meters: &Meters) {
         let card = l.limiter_card;
         t::surface_rect(card, 12.0);
         let x = card.origin.x + 12.0;
         t::text("Limiter", x, card.origin.y + 9.0, &t::attrs(&t::sans(13.0, Weight::Medium), &t::text_primary(), 0.0));
         t::text(
-            &format!("Ceiling {} dB", fmt_db(m.ceiling_db)),
+            &format!("Max output {} dB", fmt_db(m.ceiling_db).trim_end_matches(".0")),
             x,
             card.origin.y + 27.0,
             &t::attrs(&t::sans(12.0, Weight::Regular), &t::text_secondary(), 0.0),
@@ -683,9 +760,7 @@ impl PanelView {
         // Gain reduction, filling right to left.
         let bar = l.gr_bar;
         let gr = if m.limiter { meters.gr } else { 0.0 };
-        let meta = t::attrs(&t::sans(11.0, Weight::Regular), &t::text_tertiary(), 0.0);
-        t::text("Reduction", bar.origin.x, card.origin.y + 11.0, &meta);
-        let value = if gr < -0.05 { format!("{} dB", fmt_db(gr)) } else { "—".into() };
+        let value = if gr < -0.05 { format!("{} dB", fmt_db(gr)) } else { String::new() };
         let value_color = if gr < -0.05 { t::text_secondary() } else { t::text_tertiary() };
         t::text_right(&value, bar.origin.x + bar.size.width, card.origin.y + 11.0, &t::attrs(&t::digits(11.0, Weight::Regular), &value_color, 0.0));
         t::fill(bar, 1.5, &t::ink(0.07));
@@ -695,7 +770,6 @@ impl PanelView {
             t::fill(t::rect(bar.origin.x + bar.size.width - w, bar.origin.y, w, bar.size.height), 1.5, &t::warn());
         }
 
-        toggle(l.toggle, m.limiter, hover == Some(Hit::Limiter));
     }
 
     fn draw_footer(&self, m: &Model, l: &Layout, hover: Option<Hit>) {
@@ -788,20 +862,3 @@ fn power_button(r: NSRect, on: bool, status: StatusKind, level_db: f32, hovering
     t::text(label, x + icon_w + gap, cy - text.height / 2.0, &a);
 }
 
-/// Monochrome switch: on is an inverted (light-on-dark) track.
-fn toggle(r: NSRect, on: bool, hovering: bool) {
-    let radius = r.size.height / 2.0;
-    if on {
-        t::fill(r, radius, &t::ink(0.9));
-    } else {
-        t::fill(r, radius, &t::ink(if hovering { 0.16 } else { 0.11 }));
-    }
-    let d = r.size.height - 4.0;
-    let kx = if on { r.origin.x + r.size.width - d - 2.0 } else { r.origin.x + 2.0 };
-    let knob = t::rect(kx, r.origin.y + 2.0, d, d);
-    let color = if on { t::background() } else { t::ink(0.75) };
-    t::with_shadow(|| {
-        color.setFill();
-        NSBezierPath::bezierPathWithOvalInRect(knob).fill();
-    });
-}

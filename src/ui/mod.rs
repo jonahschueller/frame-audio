@@ -285,13 +285,7 @@ impl Controller {
         match event {
             Event::TogglePower => self.update(|s| s.config.enabled = !s.config.enabled, true),
             Event::SelectChannels(i) => self.update(|s| s.select_channels(i), true),
-            Event::ToggleLimiter => self.update(
-                |s| {
-                    let on = !s.config.limiter_enabled;
-                    s.set_limiter(on)
-                },
-                false,
-            ),
+            Event::SetLimiter(on) => self.update(|s| s.set_limiter(on), false),
             Event::Volume(db) => {
                 self.ivars().state.borrow_mut().set_volume_db(db);
                 self.panel().set_volume(db);

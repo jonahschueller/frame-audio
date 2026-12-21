@@ -12,7 +12,7 @@ use objc2_app_kit::{
     NSBezierPath, NSImage,
     NSImageSymbolConfiguration, NSColor, NSFont, NSFontAttributeName, NSFontWeight, NSFontWeightMedium,
     NSFontWeightRegular, NSFontWeightSemibold, NSForegroundColorAttributeName, NSGraphicsContext,
-    NSKernAttributeName, NSShadow, NSStringDrawing, NSStringDrawingOptions, NSStringNSExtendedStringDrawing,
+    NSKernAttributeName, NSStringDrawing, NSStringDrawingOptions, NSStringNSExtendedStringDrawing,
 };
 use objc2_foundation::{NSAttributedStringKey, NSDictionary, NSNumber, NSPoint, NSRect, NSSize, NSString};
 
@@ -243,18 +243,6 @@ pub fn stroke(r: NSRect, radius: f64, color: &NSColor) {
 pub fn surface_rect(r: NSRect, radius: f64) {
     fill(r, radius, &surface());
     stroke(r, radius, &ring());
-}
-
-/// Runs `f` with a small drop shadow (for the fader knob and toggle knobs).
-pub fn with_shadow(f: impl FnOnce()) {
-    NSGraphicsContext::saveGraphicsState_class();
-    let shadow = NSShadow::new();
-    shadow.setShadowColor(Some(&NSColor::blackColor().colorWithAlphaComponent(0.3)));
-    shadow.setShadowBlurRadius(3.0);
-    shadow.setShadowOffset(NSSize::new(0.0, -1.0));
-    shadow.set();
-    f();
-    NSGraphicsContext::restoreGraphicsState_class();
 }
 
 /// Runs `f` clipped to `r` with corner `radius`.

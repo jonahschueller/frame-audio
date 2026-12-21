@@ -14,7 +14,7 @@ cargo run -- route -i "nano cortex" -o "AIR 192" -c 1,2 --volume-db -6
 ./scripts/bundle.sh            # build target/release/Frame Audio.app
 ```
 
-Clicking the menu bar icon opens a translucent panel that stays open while you change settings and closes when you click anywhere else or press Esc. It has a Monitor/Live button (the speaker's waves follow the output level; hover to stop), the source device with an input meter, channel chips laid out like a patchbay (stereo pairs above the mono channels they're made of), the output device, a level fader with the stereo output meters drawn inside its track (drag, scroll, or double-click for 0 dB), and the limiter with a gain-reduction meter. Settings are stored in `~/Library/Application Support/frame-audio/config.toml`.
+Clicking the menu bar icon opens a translucent panel that stays open while you change settings and closes when you click anywhere else or press Esc. It has a Monitor/Live button (the speaker's waves follow the output level; hover to stop), the source device with an input meter, channel chips laid out like a patchbay (stereo pairs above the mono channels they're made of), the output device, a native level slider over a track with the stereo output meters drawn inside it (drag or scroll), and the limiter (native switch) with a gain-reduction meter. Settings are stored in `~/Library/Application Support/frame-audio/config.toml`.
 
 After a stream error the route restarts by itself. While a device is missing, the app tries to reconnect every 3 seconds.
 
