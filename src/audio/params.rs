@@ -83,6 +83,7 @@ pub struct LevelMeters {
     limiter_reduction_db: AtomicF32,
     underruns: AtomicU64,
     overruns: AtomicU64,
+    xruns: AtomicU64,
 }
 
 /// What the meters measured since the previous [`LevelMeters::take`].
@@ -98,6 +99,8 @@ pub struct MeterReading {
     pub underruns: u64,
     /// Total input callbacks that found the ring buffer full.
     pub overruns: u64,
+    /// Total glitches the audio system reported (a callback took too long).
+    pub xruns: u64,
 }
 
 impl LevelMeters {
@@ -110,6 +113,7 @@ impl LevelMeters {
             limiter_reduction_db: self.limiter_reduction_db.load(),
             underruns: self.underruns.load(Relaxed),
             overruns: self.overruns.load(Relaxed),
+            xruns: self.xruns.load(Relaxed),
         }
     }
 
@@ -129,5 +133,9 @@ impl LevelMeters {
 
     pub(super) fn count_overrun(&self) {
         self.overruns.fetch_add(1, Relaxed);
+    }
+
+    pub(super) fn count_xrun(&self) {
+        self.xruns.fetch_add(1, Relaxed);
     }
 }

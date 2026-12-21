@@ -119,11 +119,12 @@ fn print_meters(engine: &Engine, duration: Option<Duration>) -> anyhow::Result<(
 fn format_meters(m: &MeterReading) -> String {
     let dbfs = |peak: f32| gain_to_db(peak).max(-99.0);
     format!(
-        "in {:>6.1} dBFS  out {:>6.1} dBFS  GR {:>5.1} dB  underruns {}  overruns {}",
+        "in {:>6.1} dBFS  out {:>6.1} dBFS  GR {:>5.1} dB  underruns {}  overruns {}  xruns {}",
         dbfs(m.input_peak),
         dbfs(m.output_peaks[0].max(m.output_peaks[1])),
         m.limiter_reduction_db,
         m.underruns,
         m.overruns,
+        m.xruns,
     )
 }

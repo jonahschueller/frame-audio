@@ -65,6 +65,8 @@ pub struct StreamSetup {
     pub sample_rate: u32,
     /// Hardware buffer size, if the output device accepted a fixed one.
     pub buffer_frames: Option<u32>,
+    /// The same for the input device.
+    pub input_buffer_frames: Option<u32>,
 }
 
 impl StreamSetup {
@@ -79,11 +81,25 @@ impl StreamSetup {
         let output_config = output_config(&output, sample_rate)?;
         let channels =
             ChannelMap::new(&spec.input_channels, input_config.channels as usize, output_config.channels as usize)?;
-        let buffer_frames = match output_config.buffer_size {
-            BufferSize::Fixed(n) => Some(n),
-            BufferSize::Default => None,
-        };
-        Ok(Self { input, output, input_config, output_config, channels, sample_rate, buffer_frames })
+        let buffer_frames = fixed_buffer(&output_config);
+        let input_buffer_frames = fixed_buffer(&input_config);
+        Ok(Self {
+            input,
+            output,
+            input_config,
+            output_config,
+            channels,
+            sample_rate,
+            buffer_frames,
+            input_buffer_frames,
+        })
+    }
+}
+
+fn fixed_buffer(config: &StreamConfig) -> Option<u32> {
+    match config.buffer_size {
+        BufferSize::Fixed(n) => Some(n),
+        BufferSize::Default => None,
     }
 }
 

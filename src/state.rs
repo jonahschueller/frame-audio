@@ -35,7 +35,7 @@ pub struct State {
     pub status: String,
     /// Optional longer explanation (an error, or what was recovered from).
     pub detail: Option<String>,
-    /// The latest device list; UI item tags index into it.
+    /// The latest device list.
     pub devices: Vec<DeviceInfo>,
     /// Channel sets for the selected input; UI item tags index into it.
     pub channel_options: Vec<Vec<u16>>,
@@ -91,8 +91,8 @@ impl State {
         }
     }
 
-    pub fn select_input(&mut self, index: usize) {
-        let Some(dev) = self.devices.get(index) else { return };
+    pub fn select_input(&mut self, id: &str) {
+        let Some(dev) = self.devices.iter().find(|d| d.id == id) else { return };
         self.config.input_device = Some(dev.id.clone());
         let max = dev.input_channels;
         self.refresh_channel_options();
@@ -101,8 +101,8 @@ impl State {
         }
     }
 
-    pub fn select_output(&mut self, index: usize) {
-        if let Some(dev) = self.devices.get(index) {
+    pub fn select_output(&mut self, id: &str) {
+        if let Some(dev) = self.devices.iter().find(|d| d.id == id) {
             self.config.output_device = Some(dev.id.clone());
         }
     }
@@ -181,7 +181,7 @@ impl State {
         }
         let Some(err) = self.engine.as_ref().and_then(Engine::take_error) else { return false };
         eprintln!("stream error, restarting: {err}");
-        self.apply();
+        self.reconnect();
         if self.running() {
             self.detail = Some(format!("Restarted after a stream error: {err}"));
         }
@@ -192,8 +192,15 @@ impl State {
         if self.last_attempt.elapsed() < RETRY_INTERVAL {
             return false;
         }
-        self.apply();
+        self.reconnect();
         true
+    }
+
+    /// Restarts the route with an up-to-date device list, since devices may
+    /// have come or gone.
+    fn reconnect(&mut self) {
+        self.refresh_devices();
+        self.apply();
     }
 
     /// Levels measured since the last call (silence when nothing runs).

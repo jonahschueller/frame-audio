@@ -190,6 +190,12 @@ impl PanelView {
         self.setNeedsDisplay(true);
     }
 
+    /// Drops the levels shown so far, e.g. before the panel reopens.
+    pub fn reset_levels(&self) {
+        *self.ivars().meters.borrow_mut() = MeterDisplay::default();
+        self.setNeedsDisplay(true);
+    }
+
     /// Advances the meters by one UI tick.
     pub fn push_levels(&self, reading: &MeterReading) {
         self.ivars().meters.borrow_mut().push(reading);
