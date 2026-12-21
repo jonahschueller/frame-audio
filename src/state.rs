@@ -1,0 +1,159 @@
+//! UI-independent app state: settings, the running route, and recovery.
+
+use std::sync::Arc;
+use std::sync::atomic::Ordering::Relaxed;
+use std::time::{Duration, Instant};
+
+use crate::audio::devices::{self, DeviceInfo};
+use crate::audio::{Engine, RouteSpec, Shared};
+use crate::config::Config;
+
+/// Minimum time between automatic restart attempts.
+const RETRY_INTERVAL: Duration = Duration::from_secs(3);
+/// After a stream error, wait at least this long before restarting again.
+const ERROR_RESTART_INTERVAL: Duration = Duration::from_secs(1);
+
+pub struct State {
+    pub host: cpal::Host,
+    pub config: Config,
+    pub shared: Arc<Shared>,
+    pub engine: Option<Engine>,
+    pub status: String,
+    /// The latest device list; UI item tags index into it.
+    pub devices: Vec<DeviceInfo>,
+    /// Channel sets for the selected input; UI item tags index into it.
+    pub channel_options: Vec<Vec<u16>>,
+    last_attempt: Instant,
+}
+
+impl State {
+    pub fn new(config: Config) -> Self {
+        let host = cpal::default_host();
+        let shared = Shared::new(config.volume_db, config.limiter_enabled, config.limiter_ceiling_db);
+        let mut s = Self {
+            devices: devices::list(&host),
+            host,
+            config,
+            shared,
+            engine: None,
+            status: String::new(),
+            channel_options: Vec::new(),
+            last_attempt: Instant::now(),
+        };
+        s.refresh_channel_options();
+        s
+    }
+
+    pub fn refresh_devices(&mut self) {
+        self.devices = devices::list(&self.host);
+        self.refresh_channel_options();
+    }
+
+    fn refresh_channel_options(&mut self) {
+        self.channel_options =
+            devices::channel_options(self.input_device().map_or(0, |d| d.input_channels));
+    }
+
+    pub fn input_device(&self) -> Option<&DeviceInfo> {
+        let id = self.config.input_device.as_deref()?;
+        self.devices.iter().find(|d| d.id == id)
+    }
+
+    pub fn running(&self) -> bool {
+        self.engine.is_some()
+    }
+
+    pub fn select_input(&mut self, index: usize) {
+        let Some(dev) = self.devices.get(index) else { return };
+        self.config.input_device = Some(dev.id.clone());
+        let max = dev.input_channels;
+        self.refresh_channel_options();
+        if self.config.input_channels.iter().any(|&c| c >= max) {
+            self.config.input_channels = self.channel_options.first().cloned().unwrap_or_default();
+        }
+    }
+
+    pub fn select_output(&mut self, index: usize) {
+        if let Some(dev) = self.devices.get(index) {
+            self.config.output_device = Some(dev.id.clone());
+        }
+    }
+
+    pub fn select_channels(&mut self, index: usize) {
+        if let Some(opt) = self.channel_options.get(index) {
+            self.config.input_channels = opt.clone();
+        }
+    }
+
+    pub fn set_volume_db(&mut self, db: f32) {
+        self.config.volume_db = db;
+        self.shared.volume_db.store(db);
+    }
+
+    pub fn set_limiter(&mut self, on: bool) {
+        self.config.limiter_enabled = on;
+        self.shared.limiter_enabled.store(on, Relaxed);
+    }
+
+    /// Stops the current route and starts a new one if monitoring is on.
+    pub fn apply(&mut self) {
+        self.engine = None;
+        self.last_attempt = Instant::now();
+        let _ = self.shared.take_stream_error();
+        let c = &self.config;
+        if !c.enabled {
+            self.status = "Monitoring is off".into();
+            return;
+        }
+        let (Some(input), Some(output)) = (c.input_device.clone(), c.output_device.clone()) else {
+            self.status = "Choose an input and an output".into();
+            return;
+        };
+        let spec = RouteSpec {
+            input_device: input,
+            output_device: output,
+            input_channels: c.input_channels.clone(),
+        };
+        match Engine::start(&self.host, &spec, self.shared.clone()) {
+            Ok(engine) => {
+                let buffer = engine.buffer_frames.map_or(String::new(), |b| format!(" · {b} frames"));
+                self.status = format!("Running · {} kHz{buffer}", engine.sample_rate as f32 / 1000.0);
+                self.engine = Some(engine);
+            }
+            Err(e) => self.status = format!("{e:#}"),
+        }
+    }
+
+    /// Called periodically: restarts the route after a stream error and
+    /// retries while a device is missing (e.g. until it is plugged back in).
+    /// Returns true if the status may have changed.
+    pub fn recover(&mut self) -> bool {
+        if !self.config.enabled {
+            return false;
+        }
+        let since = self.last_attempt.elapsed();
+        if self.engine.is_some() {
+            if since < ERROR_RESTART_INTERVAL {
+                return false;
+            }
+            let Some(err) = self.shared.take_stream_error() else { return false };
+            eprintln!("stream error, restarting: {err}");
+            self.apply();
+            if self.running() {
+                self.status = format!("{} (restarted after: {err})", self.status);
+            }
+            return true;
+        }
+        if since >= RETRY_INTERVAL {
+            self.apply();
+            return true;
+        }
+        false
+    }
+
+    pub fn save(&self) {
+        if let Err(e) = self.config.save() {
+            eprintln!("failed to save config: {e:#}");
+        }
+    }
+}

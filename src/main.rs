@@ -1,6 +1,7 @@
 mod audio;
 mod config;
 mod menubar;
+mod state;
 
 use std::time::{Duration, Instant};
 
