@@ -9,9 +9,8 @@
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2_app_kit::{
-    NSBezierPath, NSImage,
-    NSImageSymbolConfiguration, NSColor, NSFont, NSFontAttributeName, NSFontWeight, NSFontWeightMedium,
-    NSFontWeightRegular, NSFontWeightSemibold, NSForegroundColorAttributeName, NSGraphicsContext,
+    NSBezierPath, NSColor, NSFont, NSFontAttributeName, NSFontWeight, NSFontWeightMedium, NSFontWeightRegular,
+    NSFontWeightSemibold, NSForegroundColorAttributeName, NSGraphicsContext, NSImage, NSImageSymbolConfiguration,
     NSKernAttributeName, NSStringDrawing, NSStringDrawingOptions, NSStringNSExtendedStringDrawing,
 };
 use objc2_foundation::{NSAttributedStringKey, NSDictionary, NSNumber, NSPoint, NSRect, NSSize, NSString};
@@ -143,12 +142,7 @@ pub fn text_right(t: &str, right: f64, y: f64, a: &Attrs) -> NSSize {
 /// Draws `text` centered in `r`.
 pub fn text_center(t: &str, r: NSRect, a: &Attrs) {
     let size = measure(t, a);
-    text(
-        t,
-        r.origin.x + (r.size.width - size.width) / 2.0,
-        r.origin.y + (r.size.height - size.height) / 2.0,
-        a,
-    );
+    text(t, r.origin.x + (r.size.width - size.width) / 2.0, r.origin.y + (r.size.height - size.height) / 2.0, a);
 }
 
 /// An SF Symbol at `size` points, colored `color`, optionally with a
@@ -216,10 +210,7 @@ pub fn inset(r: NSRect, dx: f64, dy: f64) -> NSRect {
 }
 
 pub fn contains(r: NSRect, p: NSPoint) -> bool {
-    p.x >= r.origin.x
-        && p.x <= r.origin.x + r.size.width
-        && p.y >= r.origin.y
-        && p.y <= r.origin.y + r.size.height
+    p.x >= r.origin.x && p.x <= r.origin.x + r.size.width && p.y >= r.origin.y && p.y <= r.origin.y + r.size.height
 }
 
 pub fn rounded(r: NSRect, radius: f64) -> Retained<NSBezierPath> {

@@ -4,19 +4,11 @@
 pub const MIN_DB: f32 = -60.0;
 
 pub fn db_to_gain(db: f32) -> f32 {
-    if db <= MIN_DB {
-        0.0
-    } else {
-        10f32.powf(db / 20.0)
-    }
+    if db <= MIN_DB { 0.0 } else { 10f32.powf(db / 20.0) }
 }
 
 pub fn gain_to_db(gain: f32) -> f32 {
-    if gain <= 0.0 {
-        f32::NEG_INFINITY
-    } else {
-        20.0 * gain.log10()
-    }
+    if gain <= 0.0 { f32::NEG_INFINITY } else { 20.0 * gain.log10() }
 }
 
 /// One-pole coefficient for a time constant of `ms` milliseconds.
@@ -33,10 +25,7 @@ pub struct SmoothedGain {
 
 impl SmoothedGain {
     pub fn new(sample_rate: f32, initial: f32) -> Self {
-        Self {
-            current: initial,
-            coeff: coeff(sample_rate, 20.0),
-        }
+        Self { current: initial, coeff: coeff(sample_rate, 20.0) }
     }
 
     #[inline]
@@ -60,11 +49,7 @@ pub struct Limiter {
 
 impl Limiter {
     pub fn new(sample_rate: f32, ceiling_db: f32) -> Self {
-        Self {
-            ceiling: db_to_gain(ceiling_db),
-            envelope: 0.0,
-            release: coeff(sample_rate, 150.0),
-        }
+        Self { ceiling: db_to_gain(ceiling_db), envelope: 0.0, release: coeff(sample_rate, 150.0) }
     }
 
     pub fn set_ceiling_db(&mut self, ceiling_db: f32) {
@@ -73,27 +58,15 @@ impl Limiter {
 
     /// Current gain reduction, in dB (0 when idle, negative when limiting).
     pub fn reduction_db(&self) -> f32 {
-        if self.envelope > self.ceiling {
-            gain_to_db(self.ceiling / self.envelope)
-        } else {
-            0.0
-        }
+        if self.envelope > self.ceiling { gain_to_db(self.ceiling / self.envelope) } else { 0.0 }
     }
 
     /// Processes one interleaved frame in place.
     #[inline]
     pub fn process_frame(&mut self, frame: &mut [f32]) {
         let peak = frame.iter().fold(0.0f32, |m, s| m.max(s.abs()));
-        self.envelope = if peak > self.envelope {
-            peak
-        } else {
-            peak + self.release * (self.envelope - peak)
-        };
-        let gain = if self.envelope > self.ceiling {
-            self.ceiling / self.envelope
-        } else {
-            1.0
-        };
+        self.envelope = if peak > self.envelope { peak } else { peak + self.release * (self.envelope - peak) };
+        let gain = if self.envelope > self.ceiling { self.ceiling / self.envelope } else { 1.0 };
         for s in frame {
             *s = (*s * gain).clamp(-self.ceiling, self.ceiling);
         }

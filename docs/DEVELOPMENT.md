@@ -33,14 +33,30 @@ To keep your real settings untouched while testing, run with `HOME` pointed at a
 
 ## Layout
 
-- `src/audio/engine.rs`: cpal (Core Audio) input and output streams joined by a lock-free ring buffer (`rtrb`). It picks out the selected channels, applies smoothed gain and the limiter, and corrects clock drift between the two devices.
-- `src/audio/dsp.rs`: realtime-safe gain smoothing and a stereo-linked peak limiter, with unit tests.
-- `src/audio/devices.rs`: device listing and lookup by persisted id.
-- `src/ui/mod.rs`: status item, the borderless Liquid Glass panel window (placement, close-on-outside-click), device menus, and the glue to the app state.
-- `src/ui/panel.rs`: the custom-drawn panel (layout, drawing, hit-testing, meter animation), with a native slider and switch.
-- `src/ui/theme.rs`: colors, type and drawing helpers.
+Audio (`src/audio/`):
+
+- `engine.rs`: `Engine`, a running route. Starts the two streams and exposes meters and stream errors.
+- `setup.rs`: `RouteSpec` (what to route) and `StreamSetup`, which picks devices, formats, buffer size and the `ChannelMap`.
+- `callbacks.rs`: the realtime input and output callbacks around a lock-free ring buffer (`rtrb`), including priming and clock drift correction.
+- `params.rs`: lock-free values shared with the audio thread: `MixControls` (level, limiter; written by the UI) and `LevelMeters` (written by the callbacks).
+- `dsp.rs`: gain smoothing and a stereo-linked peak limiter, with unit tests.
+- `devices.rs`: device listing and lookup by persisted id.
+
+UI (`src/ui/`):
+
+- `controller.rs`: connects the app state to the status item and panel, and runs the 30 Hz timer (meters, route recovery).
+- `window.rs`: the borderless Liquid Glass window and its placement under the status item.
+- `dismiss.rs`: closing on outside clicks and Escape.
+- `panel/`: the custom-drawn panel. `layout.rs` places its sections, `draw.rs` draws them, `meters.rs` animates the meters, and `controls.rs` holds the native slider and switch.
+- `theme.rs`: colors, type and drawing helpers.
+- `dev.rs`: the development environment variables above.
+
+Also:
+
 - `src/state.rs`: settings, the running route, and automatic recovery (restart after stream errors, reconnect every 3 s).
 - `src/config.rs`: persisted settings.
+
+Formatting follows `rustfmt.toml`; run `cargo fmt`.
 
 ## Next steps
 

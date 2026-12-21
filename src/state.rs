@@ -1,11 +1,10 @@
 //! UI-independent app state: settings, the running route, and recovery.
 
 use std::sync::Arc;
-use std::sync::atomic::Ordering::Relaxed;
 use std::time::{Duration, Instant};
 
 use crate::audio::devices::{self, DeviceInfo};
-use crate::audio::{Engine, RouteSpec, Shared};
+use crate::audio::{Engine, MeterReading, MixControls, RouteSpec};
 use crate::config::Config;
 
 /// Minimum time between automatic restart attempts.
@@ -29,7 +28,8 @@ pub enum StatusKind {
 pub struct State {
     pub host: cpal::Host,
     pub config: Config,
-    pub shared: Arc<Shared>,
+    /// Level and limiter settings, shared with the running engine.
+    controls: Arc<MixControls>,
     pub engine: Option<Engine>,
     /// One short line, e.g. "48 kHz · 128 samples".
     pub status: String,
@@ -45,12 +45,12 @@ pub struct State {
 impl State {
     pub fn new(config: Config) -> Self {
         let host = cpal::default_host();
-        let shared = Shared::new(config.volume_db, config.limiter_enabled, config.limiter_ceiling_db);
+        let controls = MixControls::new(config.volume_db, config.limiter_enabled, config.limiter_ceiling_db);
         let mut s = Self {
             devices: devices::list(&host),
             host,
             config,
-            shared,
+            controls,
             engine: None,
             status: String::new(),
             detail: None,
@@ -67,8 +67,7 @@ impl State {
     }
 
     fn refresh_channel_options(&mut self) {
-        self.channel_options =
-            devices::channel_options(self.input_device().map_or(0, |d| d.input_channels));
+        self.channel_options = devices::channel_options(self.input_device().map_or(0, |d| d.input_channels));
     }
 
     pub fn input_device(&self) -> Option<&DeviceInfo> {
@@ -116,38 +115,42 @@ impl State {
 
     pub fn set_volume_db(&mut self, db: f32) {
         self.config.volume_db = db;
-        self.shared.volume_db.store(db);
+        self.controls.set_volume_db(db);
     }
 
     pub fn set_limiter(&mut self, on: bool) {
         self.config.limiter_enabled = on;
-        self.shared.limiter_enabled.store(on, Relaxed);
+        self.controls.set_limiter_enabled(on);
     }
 
     /// Stops the current route and starts a new one if monitoring is on.
     pub fn apply(&mut self) {
         self.engine = None;
         self.last_attempt = Instant::now();
-        let _ = self.shared.take_stream_error();
         self.detail = None;
-        let c = &self.config;
-        if !c.enabled {
+        if !self.config.enabled {
             self.status = "Monitoring is off".into();
             return;
         }
-        let (Some(input), Some(output)) = (c.input_device.clone(), c.output_device.clone()) else {
-            self.status = "Choose a source and an output".into();
-            return;
-        };
-        let spec = RouteSpec {
-            input_device: input,
-            output_device: output,
-            input_channels: c.input_channels.clone(),
-        };
-        match Engine::start(&self.host, &spec, self.shared.clone()) {
+        match self.route_spec() {
+            Some(spec) => self.start(&spec),
+            None => self.status = "Choose a source and an output".into(),
+        }
+    }
+
+    /// The configured route, if both devices are chosen.
+    fn route_spec(&self) -> Option<RouteSpec> {
+        Some(RouteSpec {
+            input_device: self.config.input_device.clone()?,
+            output_device: self.config.output_device.clone()?,
+            input_channels: self.config.input_channels.clone(),
+        })
+    }
+
+    fn start(&mut self, spec: &RouteSpec) {
+        match Engine::start(&self.host, spec, self.controls.clone()) {
             Ok(engine) => {
-                let buffer = engine.buffer_frames.map_or(String::new(), |b| format!(" · {b} samples"));
-                self.status = format!("{} kHz{buffer}", engine.sample_rate as f32 / 1000.0);
+                self.status = format_stream(&engine);
                 self.engine = Some(engine);
             }
             Err(e) => {
@@ -164,29 +167,47 @@ impl State {
         if !self.config.enabled {
             return false;
         }
-        let since = self.last_attempt.elapsed();
-        if self.engine.is_some() {
-            if since < ERROR_RESTART_INTERVAL {
-                return false;
-            }
-            let Some(err) = self.shared.take_stream_error() else { return false };
-            eprintln!("stream error, restarting: {err}");
-            self.apply();
-            if self.running() {
-                self.detail = Some(format!("Restarted after a stream error: {err}"));
-            }
-            return true;
+        if self.running() { self.restart_after_stream_error() } else { self.retry_start() }
+    }
+
+    fn restart_after_stream_error(&mut self) -> bool {
+        if self.last_attempt.elapsed() < ERROR_RESTART_INTERVAL {
+            return false;
         }
-        if since >= RETRY_INTERVAL {
-            self.apply();
-            return true;
+        let Some(err) = self.engine.as_ref().and_then(Engine::take_error) else { return false };
+        eprintln!("stream error, restarting: {err}");
+        self.apply();
+        if self.running() {
+            self.detail = Some(format!("Restarted after a stream error: {err}"));
         }
-        false
+        true
+    }
+
+    fn retry_start(&mut self) -> bool {
+        if self.last_attempt.elapsed() < RETRY_INTERVAL {
+            return false;
+        }
+        self.apply();
+        true
+    }
+
+    /// Levels measured since the last call (silence when nothing runs).
+    pub fn take_meters(&self) -> MeterReading {
+        self.engine.as_ref().map(|e| e.meters().take()).unwrap_or_default()
     }
 
     pub fn save(&self) {
         if let Err(e) = self.config.save() {
             eprintln!("failed to save config: {e:#}");
         }
+    }
+}
+
+/// E.g. "48 kHz · 128 samples".
+fn format_stream(engine: &Engine) -> String {
+    let rate = format!("{} kHz", engine.sample_rate() as f32 / 1000.0);
+    match engine.buffer_frames() {
+        Some(frames) => format!("{rate} · {frames} samples"),
+        None => rate,
     }
 }

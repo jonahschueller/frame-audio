@@ -15,10 +15,7 @@ pub struct DeviceInfo {
 impl DeviceInfo {
     fn from_device(device: &Device) -> Option<Self> {
         let id = device.id().ok()?.to_string();
-        let name = device
-            .description()
-            .map(|d| d.name().to_owned())
-            .unwrap_or_else(|_| id.clone());
+        let name = device.description().map(|d| d.name().to_owned()).unwrap_or_else(|_| id.clone());
         let input = device.default_input_config().ok();
         let output = device.default_output_config().ok();
         Some(Self {
@@ -33,10 +30,8 @@ impl DeviceInfo {
 }
 
 pub fn list(host: &Host) -> Vec<DeviceInfo> {
-    let mut out: Vec<DeviceInfo> = host
-        .devices()
-        .map(|it| it.filter_map(|d| DeviceInfo::from_device(&d)).collect())
-        .unwrap_or_default();
+    let mut out: Vec<DeviceInfo> =
+        host.devices().map(|it| it.filter_map(|d| DeviceInfo::from_device(&d)).collect()).unwrap_or_default();
     out.sort_by_key(|d| d.name.to_lowercase());
     out
 }
@@ -67,9 +62,5 @@ pub fn channel_options(channels: u16) -> Vec<Vec<u16>> {
 
 /// Human label for a 0-based channel set, e.g. `[2, 3]` -> "3–4".
 pub fn channel_label(channels: &[u16]) -> String {
-    channels
-        .iter()
-        .map(|c| (c + 1).to_string())
-        .collect::<Vec<_>>()
-        .join("–")
+    channels.iter().map(|c| (c + 1).to_string()).collect::<Vec<_>>().join("–")
 }
