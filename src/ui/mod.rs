@@ -9,6 +9,7 @@ mod theme;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
+use std::time::{Duration, Instant};
 
 use block2::RcBlock;
 use objc2::rc::{Retained, Weak};
@@ -28,6 +29,10 @@ use objc2_foundation::{NSArray, NSDictionary, NSObject, NSObjectProtocol, NSPoin
 use crate::config::Config;
 use crate::state::State;
 use panel::{Event, Model, PanelView};
+
+/// How long after an automatic dismissal a status item click is treated as
+/// part of that same click.
+const DISMISS_GRACE: Duration = Duration::from_millis(400);
 
 const TICK_SECONDS: f64 = 1.0 / 30.0;
 const CORNER_RADIUS: f64 = 24.0;
@@ -76,6 +81,11 @@ struct Ivars {
     /// Whether the app has been active since the panel opened; once it
     /// resigns (Cmd-Tab, Mission Control, ...) the panel closes.
     was_active: Cell<bool>,
+    /// When the panel last closed by itself (outside click, app resigned).
+    /// The menu bar is outside the app, so a click on the status item first
+    /// dismisses the panel through the global monitor and only then reaches
+    /// `togglePanel:`, which must not reopen it.
+    dismissed_at: Cell<Option<Instant>>,
     /// Development aids: `FRAME_AUDIO_SHOW_PANEL=1` opens the panel on
     /// launch; `FRAME_AUDIO_SNAPSHOT=<file.png>` renders it to a PNG and
     /// quits (`FRAME_AUDIO_DEMO=1` adds sample meter levels).
@@ -96,9 +106,14 @@ define_class!(
     impl Controller {
         #[unsafe(method(togglePanel:))]
         fn toggle_panel(&self, _sender: Option<&AnyObject>) {
+            let just_dismissed = self
+                .ivars()
+                .dismissed_at
+                .take()
+                .is_some_and(|t| t.elapsed() < DISMISS_GRACE);
             if self.is_open() {
                 self.close();
-            } else {
+            } else if !just_dismissed {
                 self.open();
             }
         }
@@ -135,6 +150,7 @@ impl Controller {
             monitors: RefCell::new(Vec::new()),
             shown_running: Cell::new(None),
             was_active: Cell::new(false),
+            dismissed_at: Cell::new(None),
             show_on_launch: Cell::new(
                 snapshot.is_some() || std::env::var_os("FRAME_AUDIO_SHOW_PANEL").is_some(),
             ),
@@ -174,6 +190,14 @@ impl Controller {
         self.install_monitors();
     }
 
+    /// Closes the panel on the user's behalf (not via the status item).
+    fn dismiss(&self) {
+        if self.is_open() {
+            self.ivars().dismissed_at.set(Some(Instant::now()));
+            self.close();
+        }
+    }
+
     fn close(&self) {
         for monitor in self.ivars().monitors.borrow_mut().drain(..) {
             unsafe { NSEvent::removeMonitor(&monitor) };
@@ -189,7 +213,7 @@ impl Controller {
         let weak = Weak::new(self);
         let outside = RcBlock::new(move |_event: NonNull<NSEvent>| {
             if let Some(c) = weak.load() {
-                c.close();
+                c.dismiss();
             }
         });
         let clicks = NSEventMask::LeftMouseDown | NSEventMask::RightMouseDown | NSEventMask::OtherMouseDown;
@@ -397,7 +421,7 @@ impl Controller {
             if active {
                 self.ivars().was_active.set(true);
             } else if self.ivars().was_active.get() {
-                self.close();
+                self.dismiss();
                 open = false;
             }
         }

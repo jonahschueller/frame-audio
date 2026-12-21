@@ -6,12 +6,21 @@ cargo run -- devices           # list devices, channel counts, sample rates, ids
 cargo run -- route -i "nano cortex" -o "AIR 192" -c 1,2 --volume-db -6
                                # headless route with a meter readout
 ./scripts/bundle.sh            # build target/release/Frame Audio.app
+./scripts/bundle.sh --universal  # Apple silicon + Intel app and release zip
 cargo test                     # DSP unit tests
 ```
 
 Run it as the bundled `.app` to get its own microphone permission prompt. When it runs from a terminal, macOS uses the terminal's permission.
 
 Settings are stored in `~/Library/Application Support/frame-audio/config.toml`.
+
+## Releasing
+
+1. Bump `version` in `Cargo.toml` and commit.
+2. Run `./scripts/bundle.sh --universal`. This needs rustup with both macOS targets; the script adds them.
+3. Run `gh release create vX.Y.Z "target/release/Frame-Audio-X.Y.Z-macOS.zip" --generate-notes`.
+
+The app is ad-hoc signed and not notarized, so users must clear the quarantine flag (see the README).
 
 ## Environment variables
 

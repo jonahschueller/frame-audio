@@ -14,7 +14,19 @@ Frame Audio sends input channels from one audio device to the output of another.
 
 ## Install
 
-Frame Audio needs macOS 14 or later and a [Rust toolchain](https://rustup.rs).
+Frame Audio needs macOS 14 or later and runs on Apple silicon and Intel Macs.
+
+1. Download `Frame-Audio-<version>-macOS.zip` from the [latest release](https://github.com/jonahschueller/frame-audio/releases/latest).
+2. Unzip it and move **Frame Audio** to Applications.
+3. The app isn't notarized by Apple, so macOS blocks it the first time. To allow it, run:
+
+   ```sh
+   xattr -dr com.apple.quarantine "/Applications/Frame Audio.app"
+   ```
+
+   Alternatively, try to open it once, then click **Open Anyway** under **System Settings → Privacy & Security**.
+
+To build it yourself instead, you need a [Rust toolchain](https://rustup.rs):
 
 ```sh
 git clone https://github.com/jonahschueller/frame-audio.git
