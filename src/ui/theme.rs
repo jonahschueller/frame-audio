@@ -9,9 +9,10 @@
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2_app_kit::{
-    NSBezierPath, NSColor, NSFont, NSFontAttributeName, NSFontWeight, NSFontWeightMedium,
+    NSBezierPath, NSImage,
+    NSImageSymbolConfiguration, NSColor, NSFont, NSFontAttributeName, NSFontWeight, NSFontWeightMedium,
     NSFontWeightRegular, NSFontWeightSemibold, NSForegroundColorAttributeName, NSGraphicsContext,
-    NSKernAttributeName, NSShadow, NSStringDrawing,
+    NSKernAttributeName, NSShadow, NSStringDrawing, NSStringDrawingOptions, NSStringNSExtendedStringDrawing,
 };
 use objc2_foundation::{NSAttributedStringKey, NSDictionary, NSNumber, NSPoint, NSRect, NSSize, NSString};
 
@@ -148,6 +149,44 @@ pub fn text_center(t: &str, r: NSRect, a: &Attrs) {
         r.origin.y + (r.size.height - size.height) / 2.0,
         a,
     );
+}
+
+/// An SF Symbol at `size` points, colored `color`, optionally with a
+/// variable value (0..1) for symbols that support it.
+pub fn symbol(name: &str, value: Option<f64>, size: f64, color: &NSColor) -> Option<Retained<NSImage>> {
+    let name = NSString::from_str(name);
+    let image = match value {
+        Some(v) => NSImage::imageWithSystemSymbolName_variableValue_accessibilityDescription(&name, v, None),
+        None => NSImage::imageWithSystemSymbolName_accessibilityDescription(&name, None),
+    }?;
+    let config = NSImageSymbolConfiguration::configurationWithPointSize_weight(size, weight(Weight::Semibold))
+        .configurationByApplyingConfiguration(&NSImageSymbolConfiguration::configurationWithHierarchicalColor(color));
+    image.imageWithSymbolConfiguration(&config)
+}
+
+/// Height of `t` wrapped to `width`.
+pub fn text_height(t: &str, width: f64, a: &Attrs) -> f64 {
+    let r = unsafe {
+        NSString::from_str(t).boundingRectWithSize_options_attributes_context(
+            NSSize::new(width, 10_000.0),
+            NSStringDrawingOptions::UsesLineFragmentOrigin,
+            Some(a),
+            None,
+        )
+    };
+    r.size.height.ceil()
+}
+
+/// Draws `t` wrapped inside `r`, truncating the last visible line.
+pub fn text_in(t: &str, r: NSRect, a: &Attrs) {
+    unsafe {
+        NSString::from_str(t).drawWithRect_options_attributes_context(
+            r,
+            NSStringDrawingOptions::UsesLineFragmentOrigin | NSStringDrawingOptions::TruncatesLastVisibleLine,
+            Some(a),
+            None,
+        );
+    }
 }
 
 /// Shortens `t` with an ellipsis until it fits `width`.

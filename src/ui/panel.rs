@@ -35,6 +35,7 @@ pub struct Model {
     pub enabled: bool,
     pub status: StatusKind,
     pub status_text: String,
+    pub detail: Option<String>,
     pub input_name: Option<String>,
     pub input_channels: u16,
     pub channel_options: Vec<Vec<u16>>,
@@ -116,9 +117,15 @@ struct Layout {
     gr_bar: NSRect,
     quit: NSRect,
     footer_y: f64,
+    detail: Option<NSRect>,
 }
 
 const CHIP_H: f64 = 24.0;
+const POWER_W: f64 = 92.0;
+
+fn detail_attrs() -> t::Attrs {
+    t::attrs(&t::sans(11.5, Weight::Regular), &t::text_tertiary(), 0.0)
+}
 const CHIP_GAP: f64 = 4.0;
 
 fn layout(m: &Model) -> Layout {
@@ -126,8 +133,8 @@ fn layout(m: &Model) -> Layout {
     let mut y = PAD;
 
     l.header_y = y;
-    l.power = t::rect(WIDTH - PAD - 34.0, y + 1.0, 34.0, 20.0);
-    y += 22.0 + 14.0;
+    l.power = t::rect(WIDTH - PAD - POWER_W, y, POWER_W, 26.0);
+    y += 26.0 + 12.0;
 
     // Route card.
     let card_top = y;
@@ -214,7 +221,14 @@ fn layout(m: &Model) -> Layout {
 
     l.footer_y = y;
     l.quit = t::rect(WIDTH - PAD - 36.0, y - 3.0, 40.0, 20.0);
-    y += 15.0 + PAD - 2.0;
+    y += 15.0;
+    if let Some(detail) = &m.detail {
+        let w = WIDTH - 2.0 * PAD - 13.0;
+        let h = t::text_height(detail, w, &detail_attrs()).min(48.0);
+        l.detail = Some(t::rect(PAD + 13.0, y + 3.0, w, h));
+        y += 3.0 + h;
+    }
+    y += PAD - 2.0;
     l.height = y;
     l
 }
@@ -404,6 +418,15 @@ impl PanelView {
         self.setNeedsDisplay(true);
     }
 
+    /// The size the current layout needs.
+    pub fn preferred_size(&self) -> NSSize {
+        NSSize::new(WIDTH, self.ivars().layout.borrow().height)
+    }
+
+    pub fn model(&self) -> Model {
+        self.ivars().model.borrow().clone()
+    }
+
     pub fn set_volume(&self, db: f32) {
         self.ivars().model.borrow_mut().volume_db = db;
         self.setNeedsDisplay(true);
@@ -440,6 +463,7 @@ impl PanelView {
             model.enabled = true;
             model.status = StatusKind::Live;
             model.status_text = "48 kHz · 128 samples".into();
+            model.detail = std::env::var("FRAME_AUDIO_DEMO_DETAIL").ok();
         }
         let mut m = self.ivars().meters.borrow_mut();
         m.input = -14.0;
@@ -493,9 +517,11 @@ impl PanelView {
         let meters = self.ivars().meters.borrow();
         let hover = self.ivars().hover.get();
 
+        let bounds = self.bounds();
         if self.ivars().opaque.get() {
+            // Snapshots: stand in for the translucent material.
             t::background().setFill();
-            NSBezierPath::fillRect(self.bounds());
+            NSBezierPath::fillRect(bounds);
         }
 
         t::text(
@@ -504,7 +530,8 @@ impl PanelView {
             l.header_y + 2.0,
             &t::attrs(&t::sans(14.0, Weight::Semibold), &t::text_primary(), -0.2),
         );
-        toggle(l.power, m.enabled, hover == Some(Hit::Power));
+        let level = meters.out[0].max(meters.out[1]);
+        power_button(l.power, m.enabled, m.status, level, hover == Some(Hit::Power));
 
         self.draw_route(&m, &l, &meters, hover);
         self.draw_fader(&m, &l, &meters, hover);
@@ -680,8 +707,12 @@ impl PanelView {
         };
         t::fill(t::rect(PAD, l.footer_y + 4.5, 6.0, 6.0), 1.5, &marker);
         let a = t::attrs(&t::sans(12.0, Weight::Regular), &color, 0.0);
-        let text = t::fit(&m.status_text, WIDTH - 2.0 * PAD - 60.0, &a);
+        let text = t::fit(&m.status_text, WIDTH - 2.0 * PAD - 70.0, &a);
         t::text(&text, PAD + 13.0, l.footer_y, &a);
+
+        if let (Some(r), Some(detail)) = (l.detail, &m.detail) {
+            t::text_in(detail, r, &detail_attrs());
+        }
 
         let quit = if hover == Some(Hit::Quit) { t::text_primary() } else { t::text_secondary() };
         t::text_right("Quit", WIDTH - PAD, l.footer_y, &t::attrs(&t::sans(12.0, Weight::Medium), &quit, 0.0));
@@ -718,6 +749,43 @@ fn device_row(row: NSRect, name: Option<&str>, placeholder: &str, marker: &NSCol
         p.setLineCapStyle(NSLineCapStyle::Round);
         p.stroke();
     }
+}
+
+/// The main on/off control.
+///
+/// Off: a "Monitor" pill with a speaker. On: "Live" on a lightly green-tinted
+/// pill, with a speaker whose waves fill with the output level; hovering
+/// turns it into "Stop".
+fn power_button(r: NSRect, on: bool, status: StatusKind, level_db: f32, hovering: bool) {
+    let radius = r.size.height / 2.0;
+    let (symbol, value, label) = match (on, hovering) {
+        (false, _) => ("speaker.wave.2", None, "Monitor"),
+        (true, true) => ("stop.fill", None, "Stop"),
+        (true, false) => {
+            let level = ((level_db - MIN_DB) / -MIN_DB).clamp(0.0, 1.0) as f64;
+            ("speaker.wave.3.fill", Some(level), "Live")
+        }
+    };
+    let fill = match (on, status) {
+        (true, StatusKind::Live) => t::signal().colorWithAlphaComponent(if hovering { 0.3 } else { 0.22 }),
+        (true, StatusKind::Error) => t::clip().colorWithAlphaComponent(0.22),
+        (true, _) => t::warn().colorWithAlphaComponent(0.22),
+        (false, _) => t::ink(if hovering { 0.14 } else { 0.09 }),
+    };
+    t::fill(r, radius, &fill);
+
+    let a = t::attrs(&t::sans(12.5, Weight::Semibold), &t::text_primary(), 0.0);
+    let text = t::measure(label, &a);
+    let icon = t::symbol(symbol, value, 11.0, &t::text_primary());
+    let icon_w = icon.as_ref().map_or(0.0, |i| i.size().width);
+    let gap = if icon.is_some() { 6.0 } else { 0.0 };
+    let x = r.origin.x + (r.size.width - icon_w - gap - text.width) / 2.0;
+    let cy = r.origin.y + r.size.height / 2.0;
+    if let Some(icon) = icon {
+        let size = icon.size();
+        icon.drawInRect(t::rect(x, cy - size.height / 2.0, size.width, size.height));
+    }
+    t::text(label, x + icon_w + gap, cy - text.height / 2.0, &a);
 }
 
 /// Monochrome switch: on is an inverted (light-on-dark) track.

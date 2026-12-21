@@ -31,7 +31,10 @@ pub struct State {
     pub config: Config,
     pub shared: Arc<Shared>,
     pub engine: Option<Engine>,
+    /// One short line, e.g. "48 kHz · 128 samples".
     pub status: String,
+    /// Optional longer explanation (an error, or what was recovered from).
+    pub detail: Option<String>,
     /// The latest device list; UI item tags index into it.
     pub devices: Vec<DeviceInfo>,
     /// Channel sets for the selected input; UI item tags index into it.
@@ -50,6 +53,7 @@ impl State {
             shared,
             engine: None,
             status: String::new(),
+            detail: None,
             channel_options: Vec::new(),
             last_attempt: Instant::now(),
         };
@@ -125,6 +129,7 @@ impl State {
         self.engine = None;
         self.last_attempt = Instant::now();
         let _ = self.shared.take_stream_error();
+        self.detail = None;
         let c = &self.config;
         if !c.enabled {
             self.status = "Monitoring is off".into();
@@ -145,7 +150,10 @@ impl State {
                 self.status = format!("{} kHz{buffer}", engine.sample_rate as f32 / 1000.0);
                 self.engine = Some(engine);
             }
-            Err(e) => self.status = format!("{e:#}"),
+            Err(e) => {
+                self.status = "Couldn't start monitoring".into();
+                self.detail = Some(format!("{e:#}"));
+            }
         }
     }
 
@@ -165,7 +173,7 @@ impl State {
             eprintln!("stream error, restarting: {err}");
             self.apply();
             if self.running() {
-                self.status = format!("{} · recovered from: {err}", self.status);
+                self.detail = Some(format!("Restarted after a stream error: {err}"));
             }
             return true;
         }
