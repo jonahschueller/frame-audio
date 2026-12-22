@@ -81,11 +81,12 @@ fn route(args: &RouteArgs) -> anyhow::Result<()> {
     let controls = MixControls::new(args.volume_db, !args.no_limiter, Config::default().limiter_ceiling_db);
     let engine = Engine::start(&host, &spec, controls)?;
     println!(
-        "{} [{}] -> {} at {} Hz, buffer {:?}, volume {} dB, limiter {}",
+        "{} [{}] -> {} at {} -> {} Hz, buffer {:?}, volume {} dB, limiter {}",
         input.name,
         devices::channel_label(&spec.input_channels),
         output.name,
-        engine.sample_rate(),
+        engine.input_rate(),
+        engine.output_rate(),
         engine.buffer_frames(),
         args.volume_db,
         if args.no_limiter { "off" } else { "on" },

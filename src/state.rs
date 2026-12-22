@@ -215,9 +215,10 @@ impl State {
     }
 }
 
-/// E.g. "48 kHz · 128 samples".
+/// E.g. "48 kHz · 128 samples", or "44.1 → 48 kHz · 128 samples".
 fn format_stream(engine: &Engine) -> String {
-    let rate = format!("{} kHz", engine.sample_rate() as f32 / 1000.0);
+    let (input, output) = (engine.input_rate() as f32 / 1000.0, engine.output_rate() as f32 / 1000.0);
+    let rate = if input == output { format!("{output} kHz") } else { format!("{input} → {output} kHz") };
     match engine.buffer_frames() {
         Some(frames) => format!("{rate} · {frames} samples"),
         None => rate,

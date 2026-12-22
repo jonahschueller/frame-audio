@@ -5,23 +5,28 @@ use std::sync::Arc;
 
 use rtrb::{Consumer, Producer};
 
+use super::drift::{DriftControl, InputClock};
 use super::dsp::{Limiter, SmoothedGain, db_to_gain};
 use super::params::{LevelMeters, MixControls};
-use super::setup::{ChannelMap, MAX_ROUTE_CHANNELS};
+use super::resample::{Frame, Resampler};
+use super::setup::{ChannelMap, Timing};
 
 /// Copies the selected input channels into the ring buffer.
 pub struct InputCallback {
     ring: Producer<f32>,
     channels: ChannelMap,
+    clock: Arc<InputClock>,
     meters: Arc<LevelMeters>,
 }
 
 impl InputCallback {
-    pub fn new(ring: Producer<f32>, channels: ChannelMap, meters: Arc<LevelMeters>) -> Self {
-        Self { ring, channels, meters }
+    pub fn new(ring: Producer<f32>, channels: ChannelMap, clock: Arc<InputClock>, meters: Arc<LevelMeters>) -> Self {
+        Self { ring, channels, clock, meters }
     }
 
-    pub fn process(&mut self, data: &[f32]) {
+    /// `now_nanos` is the current time on a clock shared by both callbacks.
+    pub fn process(&mut self, data: &[f32], now_nanos: u64) {
+        self.clock.record(now_nanos);
         let mut peak = 0.0f32;
         for frame in data.chunks_exact(self.channels.input_channels) {
             if self.ring.slots() < self.channels.routed_channels {
@@ -37,17 +42,22 @@ impl InputCallback {
     }
 }
 
-/// Reads routed frames from the ring buffer, applies level and limiter, and
-/// writes them to the first output channels.
+/// Reads routed frames from the ring buffer, resamples them to the output's
+/// clock, applies level and limiter, and writes them to the first output
+/// channels.
 ///
 /// The input and output devices run on independent clocks, so the amount of
-/// buffered audio drifts. The callback keeps it near `target_frames`: it
-/// stays silent until that much has accumulated (at startup and after an
-/// underrun) and skips ahead when too much latency has built up.
+/// buffered audio would drift. [`DriftControl`] keeps it at the target by
+/// reading marginally faster or slower. Interruptions are handled more
+/// bluntly: the callback stays silent until the target has accumulated (at
+/// startup and after an underrun) and skips ahead when far too much has.
 pub struct OutputCallback {
     ring: Consumer<f32>,
     channels: ChannelMap,
-    target_frames: usize,
+    timing: Timing,
+    clock: Arc<InputClock>,
+    drift: DriftControl,
+    resampler: Resampler,
     primed: bool,
     gain: SmoothedGain,
     limiter: Limiter,
@@ -56,22 +66,25 @@ pub struct OutputCallback {
 }
 
 /// Skip ahead once the buffer holds this many times the target latency.
-const DRIFT_LIMIT: usize = 4;
+const SKIP_LIMIT: f64 = 4.0;
 
 impl OutputCallback {
     pub fn new(
         ring: Consumer<f32>,
         channels: ChannelMap,
-        sample_rate: u32,
-        target_frames: usize,
+        timing: Timing,
+        clock: Arc<InputClock>,
         controls: Arc<MixControls>,
         meters: Arc<LevelMeters>,
     ) -> Self {
-        let rate = sample_rate as f32;
+        let rate = timing.output_rate as f32;
         Self {
             ring,
             channels,
-            target_frames,
+            clock,
+            drift: DriftControl::new(timing.input_rate),
+            resampler: Resampler::new(timing.input_rate, timing.output_rate),
+            timing,
             primed: false,
             gain: SmoothedGain::new(rate, db_to_gain(controls.volume_db())),
             limiter: Limiter::new(rate, controls.limiter_ceiling_db()),
@@ -80,15 +93,23 @@ impl OutputCallback {
         }
     }
 
-    pub fn process(&mut self, data: &mut [f32]) {
-        if !self.prime() {
+    /// `now_nanos` is the current time on a clock shared by both callbacks.
+    pub fn process(&mut self, data: &mut [f32], now_nanos: u64) {
+        let frames = data.len() / self.channels.output_channels;
+        let target = self.timing.target_frames();
+        if !self.primed && !self.prime(frames, now_nanos) {
             return; // `data` is pre-filled with silence.
         }
-        self.skip_excess_latency();
+        if self.level(now_nanos) > target * SKIP_LIMIT {
+            self.skip_to_target(now_nanos);
+        }
+        let seconds = frames as f64 / self.timing.output_rate as f64;
+        let correction = self.drift.update(self.level(now_nanos) - target, seconds);
+        let step = self.timing.ratio() * (1.0 + correction);
+
         let limit = self.controls.limiter_enabled();
         self.limiter.set_ceiling_db(self.controls.limiter_ceiling_db());
-
-        let (peaks, underrun) = self.render(data, limit);
+        let (peaks, underrun) = self.render(data, step, limit);
 
         if underrun {
             self.meters.count_underrun();
@@ -102,28 +123,43 @@ impl OutputCallback {
         self.ring.slots() / self.channels.routed_channels
     }
 
-    /// Whether enough audio is buffered to play.
-    fn prime(&mut self) -> bool {
-        self.primed = self.primed || self.buffered_frames() >= self.target_frames;
-        self.primed
+    /// Input frames on hand, including the part of the next block that the
+    /// input device has recorded but not delivered yet.
+    fn level(&self, now_nanos: u64) -> f64 {
+        // Read the buffer first; see `InputClock::record`.
+        let buffered = self.buffered_frames() as f64;
+        let recording = self.clock.seconds_since(now_nanos) * self.timing.input_rate as f64;
+        // Bounded, in case the input has stopped.
+        buffered + recording.min(2.0 * self.timing.input_buffer as f64)
     }
 
-    /// Drops buffered audio down to the target when clock drift has let too
-    /// much accumulate.
-    fn skip_excess_latency(&mut self) {
-        let buffered = self.buffered_frames();
-        if buffered <= self.target_frames * DRIFT_LIMIT {
-            return;
+    /// Starts playing, exactly at the target level, once enough audio is
+    /// buffered. Returns whether it did.
+    fn prime(&mut self, frames: usize, now_nanos: u64) -> bool {
+        let excess = self.level(now_nanos) - self.timing.target_frames();
+        let needed = self.resampler.frames_needed(frames, self.timing.ratio());
+        if excess < 0.0 || self.buffered_frames() < needed + excess as usize {
+            return false;
         }
-        let excess = (buffered - self.target_frames) * self.channels.routed_channels;
-        if let Ok(chunk) = self.ring.read_chunk(excess) {
+        self.resampler.reset();
+        self.skip_to_target(now_nanos);
+        self.primed = true;
+        true
+    }
+
+    /// Drops buffered audio beyond the target level.
+    fn skip_to_target(&mut self, now_nanos: u64) {
+        let excess = (self.level(now_nanos) - self.timing.target_frames()).max(0.0) as usize;
+        let frames = excess.min(self.buffered_frames());
+        if let Ok(chunk) = self.ring.read_chunk(frames * self.channels.routed_channels) {
             chunk.commit_all();
         }
+        self.drift.restart();
     }
 
-    /// Fills `data` and returns the output peaks (left, right) and whether
-    /// the buffer ran dry.
-    fn render(&mut self, data: &mut [f32], limit: bool) -> ([f32; 2], bool) {
+    /// Fills `data`, moving `step` input frames per output frame. Returns the
+    /// output peaks (left, right) and whether the buffer ran dry.
+    fn render(&mut self, data: &mut [f32], step: f64, limit: bool) -> ([f32; 2], bool) {
         let target_gain = db_to_gain(self.controls.volume_db());
         let routed_channels = self.channels.routed_channels;
         let mut peaks = [0.0f32; 2];
@@ -131,9 +167,14 @@ impl OutputCallback {
 
         for out in data.chunks_exact_mut(self.channels.output_channels) {
             let gain = self.gain.next(target_gain);
-            let mut frame = [0.0f32; MAX_ROUTE_CHANNELS];
+            let mut frame = self.resampler.next(step, || {
+                read_frame(&mut self.ring, routed_channels).unwrap_or_else(|| {
+                    underrun = true;
+                    [0.0; 2]
+                })
+            });
             let frame = &mut frame[..routed_channels];
-            underrun |= !self.read_frame(frame, gain);
+            frame.iter_mut().for_each(|s| *s *= gain);
             if limit {
                 self.limiter.process_frame(frame);
             }
@@ -148,32 +189,29 @@ impl OutputCallback {
         }
         (peaks, underrun)
     }
+}
 
-    /// Reads one routed frame scaled by `gain`; returns false (leaving
-    /// silence) if the buffer doesn't hold a whole frame.
-    fn read_frame(&mut self, frame: &mut [f32], gain: f32) -> bool {
-        if self.ring.slots() < frame.len() {
-            return false;
-        }
-        for s in frame.iter_mut() {
-            *s = self.ring.pop().unwrap_or(0.0) * gain;
-        }
-        true
+/// Reads one routed frame, if the buffer holds a whole one.
+fn read_frame(ring: &mut Consumer<f32>, channels: usize) -> Option<Frame> {
+    if ring.slots() < channels {
+        return None;
     }
+    let mut frame = [0.0; 2];
+    for s in &mut frame[..channels] {
+        *s = ring.pop().unwrap_or(0.0);
+    }
+    Some(frame)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::engine::target_frames;
+    use std::f64::consts::TAU;
+
     use super::*;
 
     const RATE: u32 = 48_000;
-    /// One step of the test ramp, small enough to stay below full scale and
-    /// exact in `f32` for 2^24 frames.
-    const STEP: f32 = 1.0 / (1 << 24) as f32;
-    /// How late the system may run a simulated input callback, in frames
-    /// (1.3 ms).
-    const MAX_DELAY: u32 = 64;
+    /// Long enough to fill the resampler's filter.
+    const SETTLE: usize = 256;
 
     struct Rig {
         input: InputCallback,
@@ -183,103 +221,132 @@ mod tests {
     }
 
     impl Rig {
-        /// A route at 0 dB without limiter, so samples pass unchanged.
-        fn new(selection: &[u16], inputs: usize, outputs: usize, target_frames: usize, capacity_frames: usize) -> Self {
+        /// A route at 0 dB without limiter.
+        fn new(selection: &[u16], inputs: usize, outputs: usize, timing: Timing) -> Self {
             let channels = ChannelMap::new(selection, inputs, outputs).unwrap();
             let controls = MixControls::new(0.0, false, -1.0);
             let meters = Arc::new(LevelMeters::default());
-            let (producer, consumer) = rtrb::RingBuffer::new(capacity_frames * channels.routed_channels);
-            Self {
-                input: InputCallback::new(producer, channels.clone(), meters.clone()),
-                output: OutputCallback::new(consumer, channels, RATE, target_frames, controls.clone(), meters.clone()),
-                controls,
-                meters,
-            }
+            let clock = Arc::new(InputClock::default());
+            let capacity = timing.input_rate as usize / 2 * channels.routed_channels;
+            let (producer, consumer) = rtrb::RingBuffer::new(capacity);
+            let input = InputCallback::new(producer, channels.clone(), clock.clone(), meters.clone());
+            let output = OutputCallback::new(consumer, channels, timing, clock, controls.clone(), meters.clone());
+            Self { input, output, controls, meters }
+        }
+
+        /// Records `count` copies of `frame`.
+        fn push(&mut self, frame: &[f32], count: usize) {
+            self.input.process(&frame.repeat(count), 0);
         }
 
         /// Runs one output callback on a silent buffer, as cpal does.
-        fn pull(&mut self, samples: usize) -> Vec<f32> {
-            let mut data = vec![0.0; samples];
-            self.output.process(&mut data);
+        fn pull(&mut self, frames: usize) -> Vec<f32> {
+            let mut data = vec![0.0; frames * self.output.channels.output_channels];
+            self.output.process(&mut data, 0);
             data
         }
     }
 
+    fn timing(input_buffer: usize, output_buffer: usize) -> Timing {
+        Timing { input_rate: RATE, output_rate: RATE, input_buffer, output_buffer }
+    }
+
+    /// Asserts that the last frame of `data` is `frame`.
+    #[track_caller]
+    fn assert_ends_with(data: &[f32], frame: &[f32]) {
+        let last = &data[data.len() - frame.len()..];
+        assert!(last.iter().zip(frame).all(|(a, b)| (a - b).abs() < 1e-4), "{last:?} is not {frame:?}");
+    }
+
     #[test]
     fn routes_the_selected_pair_to_the_first_outputs() {
-        let mut rig = Rig::new(&[2, 3], 4, 4, 2, 16);
-        rig.input.process(&[0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8]);
-        assert_eq!(rig.pull(8), [0.3, 0.4, 0.0, 0.0, 0.7, 0.8, 0.0, 0.0]);
-        let reading = rig.meters.take();
-        assert_eq!(reading.input_peak, 0.8);
-        assert_eq!(reading.output_peaks, [0.7, 0.8]);
+        let mut rig = Rig::new(&[2, 3], 4, 4, timing(SETTLE, SETTLE));
+        rig.push(&[0.1, 0.2, 0.3, -0.4], 4 * SETTLE);
+        assert_ends_with(&rig.pull(SETTLE), &[0.3, -0.4, 0.0, 0.0]);
+        assert_eq!(rig.meters.take().input_peak, 0.4);
+        rig.pull(SETTLE);
+        let [left, right] = rig.meters.take().output_peaks;
+        assert!((left - 0.3).abs() < 1e-4 && (right - 0.4).abs() < 1e-4);
     }
 
     #[test]
     fn routes_mono_to_both_outputs() {
-        let mut rig = Rig::new(&[1], 2, 2, 2, 16);
-        rig.input.process(&[0.1, 0.2, 0.3, 0.4]);
-        assert_eq!(rig.pull(4), [0.2, 0.2, 0.4, 0.4]);
+        let mut rig = Rig::new(&[1], 2, 2, timing(SETTLE, SETTLE));
+        rig.push(&[0.1, 0.2], 4 * SETTLE);
+        assert_ends_with(&rig.pull(SETTLE), &[0.2, 0.2]);
     }
 
     #[test]
     fn mono_output_meters_both_sides() {
-        let mut rig = Rig::new(&[0], 1, 1, 2, 16);
-        rig.input.process(&[0.25, -0.5]);
-        assert_eq!(rig.pull(2), [0.25, -0.5]);
-        assert_eq!(rig.meters.take().output_peaks, [0.5, 0.5]);
+        let mut rig = Rig::new(&[0], 1, 1, timing(SETTLE, SETTLE));
+        rig.push(&[-0.5], 4 * SETTLE);
+        assert_ends_with(&rig.pull(SETTLE), &[-0.5]);
+        let peaks = rig.meters.take().output_peaks;
+        assert!(peaks[0] >= 0.5 && peaks[0] == peaks[1]);
     }
 
     #[test]
     fn stays_silent_until_primed() {
-        let mut rig = Rig::new(&[0], 1, 1, 4, 16);
-        rig.input.process(&[0.5; 3]);
-        assert_eq!(rig.pull(2), [0.0; 2]);
-        rig.input.process(&[0.5]);
-        assert_eq!(rig.pull(2), [0.5; 2]);
+        let timing = timing(SETTLE, SETTLE);
+        let target = timing.target_frames() as usize;
+        let mut rig = Rig::new(&[0], 1, 1, timing);
+        rig.push(&[0.5], target - 1);
+        assert!(rig.pull(SETTLE).iter().all(|&s| s == 0.0));
+        rig.push(&[0.5], 1);
+        assert_ends_with(&rig.pull(SETTLE), &[0.5]);
         assert_eq!(rig.meters.take().underruns, 0);
     }
 
     #[test]
     fn underrun_is_counted_once_and_primes_again() {
-        let mut rig = Rig::new(&[0], 1, 1, 4, 16);
-        rig.input.process(&[0.5; 4]);
-        assert_eq!(rig.pull(6), [0.5, 0.5, 0.5, 0.5, 0.0, 0.0]);
-        rig.input.process(&[0.5; 3]);
-        assert_eq!(rig.pull(2), [0.0; 2]);
-        rig.input.process(&[0.5]);
-        assert_eq!(rig.pull(2), [0.5; 2]);
+        let timing = timing(SETTLE, SETTLE);
+        let target = timing.target_frames() as usize;
+        let mut rig = Rig::new(&[0], 1, 1, timing);
+        rig.push(&[0.5], target);
+        rig.pull(SETTLE);
+        rig.pull(SETTLE);
+        assert_ends_with(&rig.pull(SETTLE), &[0.0]);
+        rig.push(&[0.5], target - 1);
+        assert!(rig.pull(SETTLE).iter().all(|&s| s == 0.0));
+        rig.push(&[0.5], 1);
+        assert_ends_with(&rig.pull(SETTLE), &[0.5]);
         assert_eq!(rig.meters.take().underruns, 1);
     }
 
     #[test]
     fn overrun_keeps_whole_frames() {
-        let mut rig = Rig::new(&[0, 1], 2, 2, 2, 2);
-        rig.input.process(&[0.1, 0.2, 0.3, 0.4, 0.5, 0.6]);
-        assert_eq!(rig.pull(4), [0.1, 0.2, 0.3, 0.4]);
+        let mut rig = Rig::new(&[0, 1], 2, 2, timing(SETTLE, SETTLE));
+        rig.push(&[0.1, 0.2], RATE as usize);
         assert_eq!(rig.meters.take().overruns, 1);
+        assert_ends_with(&rig.pull(SETTLE), &[0.1, 0.2]);
     }
 
     #[test]
     fn limiter_applies_only_when_enabled() {
-        let mut rig = Rig::new(&[0], 1, 1, 1, 16);
-        rig.input.process(&[2.0]);
-        assert_eq!(rig.pull(1), [2.0]);
+        let mut rig = Rig::new(&[0], 1, 1, timing(SETTLE, SETTLE));
+        rig.push(&[2.0], 4 * SETTLE);
+        assert_ends_with(&rig.pull(SETTLE), &[2.0]);
         assert_eq!(rig.meters.take().limiter_reduction_db, 0.0);
         rig.controls.set_limiter_enabled(true);
-        rig.input.process(&[2.0]);
-        assert!(rig.pull(1)[0] <= db_to_gain(-1.0));
+        assert!(rig.pull(SETTLE).iter().all(|&s| s <= db_to_gain(-1.0)));
         assert!(rig.meters.take().limiter_reduction_db < 0.0);
     }
 
     // --- Two devices on independent clocks ----------------------------------
 
+    /// The test tone, which doesn't line up with any buffer size.
+    const TONE_HZ: f64 = 1234.0;
+    /// How late the system may run a simulated input callback, in seconds
+    /// (64 frames at 48 kHz).
+    const MAX_DELAY: f64 = 64.0 / 48_000.0;
+
     struct Simulation {
-        input_buffer: usize,
-        output_buffer: usize,
+        timing: Timing,
         /// How much faster the input clock runs, in parts per million.
         input_ppm: f64,
         seconds: f64,
+        /// The input delivers nothing during this time.
+        input_stall: std::ops::Range<f64>,
     }
 
     /// What a listener would notice after playback has started.
@@ -287,100 +354,131 @@ mod tests {
     struct Heard {
         /// Times the output went silent.
         gaps: u32,
-        silent_frames: u32,
-        /// Times the signal jumped ahead without going silent.
-        skips: u32,
-        max_buffered_frames: usize,
+        /// Times the tone jumped without going silent.
+        clicks: u32,
+        /// Range of the buffer level, in input frames.
+        min_level: f64,
+        max_level: f64,
+        final_level: f64,
         underruns: u64,
         overruns: u64,
     }
 
     impl Simulation {
-        /// Calls both callbacks in the order their clocks dictate. The input
-        /// is a ramp rising one [`STEP`] per frame, so gaps show as zeros and
-        /// skips as larger steps.
+        fn new(timing: Timing, input_ppm: f64, seconds: f64) -> Self {
+            Self { timing, input_ppm, seconds, input_stall: 0.0..0.0 }
+        }
+
+        /// Plays a sine tone, calling both callbacks in the order their
+        /// clocks dictate. Gaps show as zeros. Three neighboring samples of a
+        /// steady sine determine each other, so clicks show as exceptions.
         fn run(&self) -> Heard {
-            let target = target_frames(Some(self.input_buffer as u32), Some(self.output_buffer as u32));
-            let mut rig = Rig::new(&[0], 1, 1, target, RATE as usize / 2);
-            let input_period = self.input_buffer as f64 / (1.0 + self.input_ppm * 1e-6);
-            let output_period = self.output_buffer as f64;
-            let end = self.seconds * RATE as f64;
+            let Timing { input_rate, output_rate, input_buffer, output_buffer } = self.timing;
+            let mut rig = Rig::new(&[0], 1, 1, self.timing.clone());
+            let input_period = input_buffer as f64 / (input_rate as f64 * (1.0 + self.input_ppm * 1e-6));
+            let output_period = output_buffer as f64 / output_rate as f64;
+            let sine_factor = 2.0 * (TAU * TONE_HZ / output_rate as f64).cos();
+            let nanos = |seconds: f64| (seconds * 1e9) as u64;
             // Offset the clocks, so that callbacks don't start out coinciding.
             let (mut next_input, mut next_output) = (0.0, output_period * 0.37);
 
-            let mut heard = Heard::default();
-            let mut ramp = 0u32;
-            let mut delay = 0u32;
-            let mut previous = 0.0f32;
-            let mut started = false;
-            while next_output < end {
-                if next_input + f64::from(delay) <= next_output {
-                    let data: Vec<f32> = (0..self.input_buffer as u32).map(|i| (ramp + i + 1) as f32 * STEP).collect();
-                    ramp += self.input_buffer as u32;
-                    rig.input.process(&data);
+            let mut heard = Heard { min_level: f64::MAX, ..Heard::default() };
+            let (mut recorded, mut delay) = (0u64, 0u32);
+            let mut last = [0.0f64; 2];
+            let mut since_silence = None;
+            let mut data = vec![0.0f32; input_buffer];
+            while next_output < self.seconds {
+                let input_time = next_input + MAX_DELAY * delay as f64 / 64.0;
+                if input_time <= next_output {
+                    for s in &mut data {
+                        recorded += 1;
+                        *s = 0.5 * (TAU * TONE_HZ * recorded as f64 / input_rate as f64).sin() as f32;
+                    }
+                    if !self.input_stall.contains(&input_time) {
+                        rig.input.process(&data, nanos(input_time));
+                    }
                     next_input += input_period;
                     // Any fixed, irregular sequence will do.
-                    delay = (delay * 37 + 11) % (MAX_DELAY + 1);
-                    heard.max_buffered_frames = heard.max_buffered_frames.max(rig.output.buffered_frames());
+                    delay = (delay * 37 + 11) % 65;
                     continue;
                 }
-                for sample in rig.pull(self.output_buffer) {
+                if rig.output.primed {
+                    heard.final_level = rig.output.level(nanos(next_output));
+                    heard.min_level = heard.min_level.min(heard.final_level);
+                    heard.max_level = heard.max_level.max(heard.final_level);
+                }
+                let mut block = vec![0.0; output_buffer];
+                rig.output.process(&mut block, nanos(next_output));
+                for sample in block.into_iter().map(f64::from) {
                     if sample == 0.0 {
-                        heard.gaps += u32::from(started && previous != 0.0);
-                        heard.silent_frames += u32::from(started);
+                        heard.gaps += u32::from(since_silence.is_some_and(|n| n > 0));
+                        since_silence = since_silence.map(|_| 0);
                     } else {
-                        heard.skips += u32::from(previous != 0.0 && sample - previous > 2.0 * STEP);
-                        started = true;
+                        let n = since_silence.map_or(1, |n: u32| n + 1);
+                        // Fading in after silence is not a click.
+                        let expected = sine_factor * last[1] - last[0];
+                        heard.clicks += u32::from(n > 200 && (sample - expected).abs() > 0.01);
+                        since_silence = Some(n);
                     }
-                    previous = sample;
+                    last = [last[1], sample];
                 }
                 next_output += output_period;
             }
-            assert!(started, "nothing was played");
+            assert!(since_silence.is_some(), "nothing was played");
             let reading = rig.meters.take();
             Heard { underruns: reading.underruns, overruns: reading.overruns, ..heard }
         }
     }
 
+    #[track_caller]
+    fn assert_uninterrupted(simulation: Simulation) -> Heard {
+        let heard = simulation.run();
+        let flaws = (heard.gaps, heard.clicks, heard.underruns, heard.overruns);
+        assert_eq!(flaws, (0, 0, 0, 0), "{:?} at {} ppm: {heard:?}", simulation.timing, simulation.input_ppm);
+        heard
+    }
+
     #[test]
-    fn equal_clocks_play_without_interruption() {
-        for (input_buffer, output_buffer) in [(128, 128), (1024, 128), (128, 1024), (480, 512)] {
-            let heard = Simulation { input_buffer, output_buffer, input_ppm: 0.0, seconds: 20.0 }.run();
-            assert_eq!(
-                (heard.gaps, heard.skips, heard.overruns),
-                (0, 0, 0),
-                "{input_buffer} in, {output_buffer} out: {heard:?}"
-            );
+    fn plays_any_combination_of_buffer_sizes() {
+        for (input_buffer, output_buffer) in [(128, 128), (1024, 128), (128, 1024), (480, 512), (64, 32)] {
+            assert_uninterrupted(Simulation::new(timing(input_buffer, output_buffer), 0.0, 20.0));
         }
     }
 
-    /// Current behavior: the buffer runs dry, plays silence, and recovers.
     #[test]
-    fn slow_input_causes_short_gaps() {
-        let heard = Simulation { input_buffer: 128, output_buffer: 128, input_ppm: -500.0, seconds: 60.0 }.run();
-        assert!(heard.gaps > 0, "{heard:?}");
-        assert_eq!(u64::from(heard.gaps), heard.underruns, "{heard:?}");
-        assert!(heard.silent_frames <= heard.gaps * 3 * 128, "{heard:?}");
+    fn plays_between_different_sample_rates() {
+        for (input_rate, output_rate) in [(48_000, 44_100), (44_100, 48_000), (24_000, 48_000), (96_000, 48_000)] {
+            let timing = Timing { input_rate, output_rate, ..timing(128, 128) };
+            assert_uninterrupted(Simulation::new(timing, 100.0, 20.0));
+        }
     }
 
-    /// Current behavior: latency builds up to the drift limit, then the
-    /// excess is skipped.
     #[test]
-    fn fast_input_skips_ahead_and_bounds_latency() {
-        let heard = Simulation { input_buffer: 128, output_buffer: 128, input_ppm: 500.0, seconds: 60.0 }.run();
-        assert!(heard.skips > 0, "{heard:?}");
-        assert_eq!((heard.gaps, heard.overruns), (0, 0), "{heard:?}");
-        assert!(heard.max_buffered_frames <= 256 * DRIFT_LIMIT + 128, "{heard:?}");
-    }
-
-    /// The goal for the adaptive resampler, at a realistic clock mismatch. Run
-    /// it with `cargo test -- --ignored` to see how far off we are; it
-    /// replaces the two tests above once it passes.
-    #[test]
-    #[ignore = "needs the adaptive resampler"]
     fn drifting_clocks_play_without_interruption() {
-        let runs = [-100.0, 100.0]
-            .map(|input_ppm| Simulation { input_buffer: 128, output_buffer: 128, input_ppm, seconds: 200.0 }.run());
-        assert!(runs.iter().all(|heard| heard.gaps == 0 && heard.skips == 0), "{runs:#?}");
+        for input_ppm in [-100.0, 100.0] {
+            let timing = timing(128, 128);
+            let target = timing.target_frames();
+            let heard = assert_uninterrupted(Simulation::new(timing, input_ppm, 200.0));
+            // The latency stays put, within the simulated irregularity.
+            assert!(heard.min_level > target - 80.0 && heard.max_level < target + 80.0, "{heard:?}");
+        }
+    }
+
+    #[test]
+    fn extreme_drift_plays_without_interruption() {
+        for input_ppm in [-500.0, 500.0] {
+            assert_uninterrupted(Simulation::new(timing(128, 128), input_ppm, 60.0));
+        }
+    }
+
+    #[test]
+    fn recovers_once_from_a_stalled_input() {
+        let timing = timing(128, 128);
+        let target = timing.target_frames();
+        let stalled = Simulation { input_stall: 5.0..5.5, ..Simulation::new(timing, 50.0, 30.0) };
+        let heard = stalled.run();
+        // The tone also clicks where it is cut off.
+        assert_eq!((heard.gaps, heard.underruns, heard.overruns), (1, 1, 0), "{heard:?}");
+        assert!((heard.final_level - target).abs() < 80.0, "{heard:?}");
     }
 }

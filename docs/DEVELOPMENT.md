@@ -8,7 +8,6 @@ cargo run -- route -i "nano cortex" -o "AIR 192" -c 1,2 --volume-db -6
 ./scripts/bundle.sh            # build target/release/Frame Audio.app
 ./scripts/bundle.sh --universal  # Apple silicon + Intel app and release zip
 cargo test                     # unit tests, no audio hardware needed
-cargo test -- --ignored        # goals not met yet (playing through clock drift)
 ```
 
 Run it as the bundled `.app` to get its own microphone permission prompt. When it runs from a terminal, macOS uses the terminal's permission.
@@ -38,8 +37,10 @@ To keep your real settings untouched while testing, run with `HOME` pointed at a
 Audio (`src/audio/`):
 
 - `engine.rs`: `Engine`, a running route. Starts the two streams and exposes meters and stream errors.
-- `setup.rs`: `RouteSpec` (what to route) and `StreamSetup`, which picks devices, formats, buffer size and the `ChannelMap`.
-- `callbacks.rs`: the realtime input and output callbacks around a lock-free ring buffer (`rtrb`), including priming and clock drift correction. Its tests simulate two devices on independent clocks.
+- `setup.rs`: `RouteSpec` (what to route) and `StreamSetup`, which picks devices, formats, buffer size, the `ChannelMap` and the `Timing` (rates, buffer sizes, target latency).
+- `callbacks.rs`: the realtime input and output callbacks around a lock-free ring buffer (`rtrb`), including priming and skipping after interruptions. Its tests simulate two devices on independent clocks.
+- `drift.rs`: `DriftControl`, which holds the amount of buffered audio steady by adjusting the reading speed by a few millionths.
+- `resample.rs`: `Resampler`, a windowed sinc filter that reads the input at that speed and converts between sample rates.
 - `params.rs`: lock-free values shared with the audio thread: `MixControls` (level, limiter; written by the UI) and `LevelMeters` (written by the callbacks).
 - `dsp.rs`: gain smoothing and a stereo-linked peak limiter, with unit tests.
 - `devices.rs`: device listing and lookup by persisted id.
@@ -63,6 +64,5 @@ Formatting follows `rustfmt.toml`; run `cargo fmt`. CI (`.github/workflows/ci.ym
 
 ## Next steps
 
-- Resampling, so devices at different sample rates can be routed.
 - Choosing the output channel pair.
 - A larger settings window (planned with [Rune](https://github.com/anomalyco/rune)) and a lookahead limiter.

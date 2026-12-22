@@ -2,16 +2,15 @@
 //! buffer.
 
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use cpal::traits::{DeviceTrait, StreamTrait};
 use cpal::{ErrorKind, Host, Stream};
 
 use super::callbacks::{InputCallback, OutputCallback};
+use super::drift::InputClock;
 use super::params::{LevelMeters, MixControls};
-use super::setup::{RouteSpec, StreamSetup};
-
-/// Hardware buffer size assumed when the device doesn't report one.
-const FALLBACK_BUFFER_FRAMES: u32 = 512;
+use super::setup::{RouteSpec, StreamSetup, Timing};
 
 /// Holds the latest error that stopped either stream.
 #[derive(Default)]
@@ -49,7 +48,7 @@ fn is_fatal(kind: ErrorKind) -> bool {
 pub struct Engine {
     _input: Stream,
     _output: Stream,
-    sample_rate: u32,
+    timing: Timing,
     buffer_frames: Option<u32>,
     meters: Arc<LevelMeters>,
     errors: Arc<StreamErrors>,
@@ -62,23 +61,29 @@ impl Engine {
         let errors = Arc::new(StreamErrors::default());
 
         let (input_cb, output_cb) = callbacks(&setup, controls, &meters);
-        let input = start_input(&setup, input_cb, &errors, &meters)?;
-        let output = start_output(&setup, output_cb, &errors, &meters)?;
+        // Both callbacks measure time from here.
+        let epoch = Instant::now();
+        let input = start_input(&setup, input_cb, epoch, &errors, &meters)?;
+        let output = start_output(&setup, output_cb, epoch, &errors, &meters)?;
         output.play()?;
         input.play()?;
 
         Ok(Self {
             _input: input,
             _output: output,
-            sample_rate: setup.sample_rate,
+            timing: setup.timing,
             buffer_frames: setup.buffer_frames,
             meters,
             errors,
         })
     }
 
-    pub fn sample_rate(&self) -> u32 {
-        self.sample_rate
+    pub fn input_rate(&self) -> u32 {
+        self.timing.input_rate
+    }
+
+    pub fn output_rate(&self) -> u32 {
+        self.timing.output_rate
     }
 
     /// Hardware buffer size, if the device accepted a fixed one.
@@ -103,33 +108,26 @@ fn callbacks(
     meters: &Arc<LevelMeters>,
 ) -> (InputCallback, OutputCallback) {
     let channels = &setup.channels;
-    let capacity = setup.sample_rate as usize / 2 * channels.routed_channels;
+    let capacity = setup.timing.input_rate as usize / 2 * channels.routed_channels;
     let (producer, consumer) = rtrb::RingBuffer::<f32>::new(capacity);
-    let target_frames = target_frames(setup.input_buffer_frames, setup.buffer_frames);
+    let clock = Arc::new(InputClock::default());
 
-    let input = InputCallback::new(producer, channels.clone(), meters.clone());
-    let output =
-        OutputCallback::new(consumer, channels.clone(), setup.sample_rate, target_frames, controls, meters.clone());
+    let input = InputCallback::new(producer, channels.clone(), clock.clone(), meters.clone());
+    let output = OutputCallback::new(consumer, channels.clone(), setup.timing.clone(), clock, controls, meters.clone());
     (input, output)
-}
-
-/// Target latency of the ring buffer: one hardware buffer of each device.
-/// Input arrives and output leaves in whole buffers, so holding less than
-/// both would run dry between two input callbacks.
-pub(super) fn target_frames(input_buffer: Option<u32>, output_buffer: Option<u32>) -> usize {
-    [input_buffer, output_buffer].iter().map(|b| b.unwrap_or(FALLBACK_BUFFER_FRAMES) as usize).sum()
 }
 
 fn start_input(
     setup: &StreamSetup,
     mut cb: InputCallback,
+    epoch: Instant,
     errors: &Arc<StreamErrors>,
     meters: &Arc<LevelMeters>,
 ) -> anyhow::Result<Stream> {
     let (errors, meters) = (errors.clone(), meters.clone());
     Ok(setup.input.build_input_stream::<f32, _, _>(
         setup.input_config,
-        move |data, _| cb.process(data),
+        move |data, _| cb.process(data, epoch.elapsed().as_nanos() as u64),
         move |e| errors.handle(e, &meters),
         None,
     )?)
@@ -138,13 +136,14 @@ fn start_input(
 fn start_output(
     setup: &StreamSetup,
     mut cb: OutputCallback,
+    epoch: Instant,
     errors: &Arc<StreamErrors>,
     meters: &Arc<LevelMeters>,
 ) -> anyhow::Result<Stream> {
     let (errors, meters) = (errors.clone(), meters.clone());
     Ok(setup.output.build_output_stream::<f32, _, _>(
         setup.output_config,
-        move |data, _| cb.process(data),
+        move |data, _| cb.process(data, epoch.elapsed().as_nanos() as u64),
         move |e| errors.handle(e, &meters),
         None,
     )?)
@@ -171,12 +170,5 @@ mod tests {
             assert!(errors.take().is_some());
         }
         assert_eq!(meters.take().xruns, 0);
-    }
-
-    #[test]
-    fn target_latency_covers_both_devices() {
-        assert_eq!(target_frames(Some(128), Some(128)), 256);
-        assert_eq!(target_frames(Some(1024), Some(128)), 1152);
-        assert_eq!(target_frames(None, Some(128)), FALLBACK_BUFFER_FRAMES as usize + 128);
     }
 }

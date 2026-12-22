@@ -10,6 +10,7 @@ Frame Audio sends input channels from one audio device to the output of another.
 - **Low latency.** It runs on Core Audio with 128-sample buffers, which is fast enough to play guitar through.
 - **Level and limiter.** A fader shows the output meters inside it. A limiter, on by default, keeps the output below −1 dB.
 - **Stays out of the way.** It lives in the menu bar with no Dock icon. The panel closes when you click elsewhere, and settings are remembered.
+- **Stays in sync.** Two devices never run at exactly the same speed. Frame Audio continuously compensates, so long sessions play without dropouts and the latency stays the same.
 - **Recovers by itself.** If you unplug a device or the audio stream fails, Frame Audio reconnects once the device is back.
 
 ## Install
@@ -50,7 +51,7 @@ The panel shows the signal chain from source to output. Drag or scroll over the 
 
 ## Good to know
 
-- **Sample rates must match.** Both devices need the same sample rate, for example 48 kHz. Set it in **Audio MIDI Setup** if they differ.
+- **Sample rates can differ.** Each device keeps the rate it is set to, and Frame Audio converts between them.
 - **Output channels.** Audio always plays on the first two channels of the output device.
 - **Command line.** The app's binary also works in a terminal: `frame-audio devices` lists your devices and `frame-audio route` runs a route without the menu bar. Run `frame-audio --help` for details. The binary is at `/Applications/Frame Audio.app/Contents/MacOS/frame-audio`.
 
