@@ -116,7 +116,7 @@ fn callbacks(
 /// Target latency of the ring buffer: one hardware buffer of each device.
 /// Input arrives and output leaves in whole buffers, so holding less than
 /// both would run dry between two input callbacks.
-fn target_frames(input_buffer: Option<u32>, output_buffer: Option<u32>) -> usize {
+pub(super) fn target_frames(input_buffer: Option<u32>, output_buffer: Option<u32>) -> usize {
     [input_buffer, output_buffer].iter().map(|b| b.unwrap_or(FALLBACK_BUFFER_FRAMES) as usize).sum()
 }
 

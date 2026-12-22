@@ -7,7 +7,8 @@ cargo run -- route -i "nano cortex" -o "AIR 192" -c 1,2 --volume-db -6
                                # headless route with a meter readout
 ./scripts/bundle.sh            # build target/release/Frame Audio.app
 ./scripts/bundle.sh --universal  # Apple silicon + Intel app and release zip
-cargo test                     # DSP unit tests
+cargo test                     # unit tests, no audio hardware needed
+cargo test -- --ignored        # goals not met yet (playing through clock drift)
 ```
 
 Run it as the bundled `.app` to get its own microphone permission prompt. When it runs from a terminal, macOS uses the terminal's permission.
@@ -38,7 +39,7 @@ Audio (`src/audio/`):
 
 - `engine.rs`: `Engine`, a running route. Starts the two streams and exposes meters and stream errors.
 - `setup.rs`: `RouteSpec` (what to route) and `StreamSetup`, which picks devices, formats, buffer size and the `ChannelMap`.
-- `callbacks.rs`: the realtime input and output callbacks around a lock-free ring buffer (`rtrb`), including priming and clock drift correction.
+- `callbacks.rs`: the realtime input and output callbacks around a lock-free ring buffer (`rtrb`), including priming and clock drift correction. Its tests simulate two devices on independent clocks.
 - `params.rs`: lock-free values shared with the audio thread: `MixControls` (level, limiter; written by the UI) and `LevelMeters` (written by the callbacks).
 - `dsp.rs`: gain smoothing and a stereo-linked peak limiter, with unit tests.
 - `devices.rs`: device listing and lookup by persisted id.
@@ -58,7 +59,7 @@ Also:
 - `src/state.rs`: settings, the running route, and automatic recovery (restart after stream errors, reconnect every 3 s).
 - `src/config.rs`: persisted settings.
 
-Formatting follows `rustfmt.toml`; run `cargo fmt`.
+Formatting follows `rustfmt.toml`; run `cargo fmt`. CI (`.github/workflows/ci.yml`) checks formatting, Clippy and the tests, and builds the universal app.
 
 ## Next steps
 

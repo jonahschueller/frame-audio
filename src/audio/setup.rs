@@ -37,7 +37,7 @@ pub struct ChannelMap {
 }
 
 impl ChannelMap {
-    fn new(selection: &[u16], input_channels: usize, output_channels: usize) -> anyhow::Result<Self> {
+    pub(super) fn new(selection: &[u16], input_channels: usize, output_channels: usize) -> anyhow::Result<Self> {
         if selection.is_empty() {
             bail!("no input channels selected");
         }

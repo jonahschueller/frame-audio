@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy --no-self-update
+          rustup default stable
+      - name: Formatting
+        run: cargo fmt --check
+      - name: Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Tests
+        run: cargo test --locked
+      - name: Universal app
+        run: ./scripts/bundle.sh --universal
+      - name: Verify the app
+        run: |
+          app="target/release/Frame Audio.app"
+          codesign --verify --strict "$app"
+          archs=" $(lipo -archs "$app/Contents/MacOS/frame-audio") "
+          echo "Architectures:$archs"
+          [[ "$archs" == *" arm64 "* && "$archs" == *" x86_64 "* ]]
+          "$app/Contents/MacOS/frame-audio" --version
