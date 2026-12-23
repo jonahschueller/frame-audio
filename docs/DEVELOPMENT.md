@@ -51,7 +51,7 @@ UI (`src/ui/`):
 - `window.rs`: the borderless Liquid Glass window and its placement under the status item.
 - `dismiss.rs`: closing on outside clicks and Escape.
 - `panel/`: the custom-drawn panel showing the signal chain. `layout.rs` places the stages, `draw.rs` draws them, `meters.rs` animates the meters, and `controls.rs` holds the native level slider.
-- `settings.rs`: the settings window (limiter and its ceiling).
+- `settings.rs`: the settings window (launch at login, limiter and its ceiling).
 - `theme.rs`: colors, type and drawing helpers.
 - `dev.rs`: the development environment variables above.
 
@@ -59,6 +59,7 @@ Also:
 
 - `src/state.rs`: settings, the running route, and automatic recovery (restart after stream errors, reconnect every 3 s).
 - `src/config.rs`: persisted settings.
+- `src/launch_at_login.rs`: the login item (`SMAppService`). macOS holds this setting, not the config file, and it only works from the bundled `.app`.
 
 Formatting follows `rustfmt.toml`; run `cargo fmt`. CI (`.github/workflows/ci.yml`) checks formatting, Clippy and the tests, and builds the universal app.
 

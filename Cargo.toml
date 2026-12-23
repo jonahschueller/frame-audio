@@ -16,6 +16,7 @@ objc2 = "0.6.5"
 objc2-app-kit = "0.3.2"
 objc2-foundation = "0.3.2"
 objc2-quartz-core = "0.3.2"
+objc2-service-management = "0.3.2"
 rtrb = "0.4.1"
 serde = { version = "1.0.230", features = ["derive"] }
 toml = "1.2.3"

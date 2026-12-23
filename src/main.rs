@@ -1,5 +1,6 @@
 mod audio;
 mod config;
+mod launch_at_login;
 mod state;
 mod ui;
 
