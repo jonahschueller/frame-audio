@@ -2,20 +2,17 @@
 //! buffer.
 
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use cpal::traits::{DeviceTrait, StreamTrait};
-use cpal::{Host, Stream};
+use cpal::{ErrorKind, Host, Stream};
 
 use super::callbacks::{InputCallback, OutputCallback};
+use super::drift::InputClock;
 use super::params::{LevelMeters, MixControls};
-use super::setup::{RouteSpec, StreamSetup};
+use super::setup::{RouteSpec, StreamSetup, Timing};
 
-/// Target latency of the ring buffer, in hardware buffers.
-const TARGET_BUFFERS: usize = 2;
-/// Hardware buffer size assumed when the device doesn't report one.
-const FALLBACK_BUFFER_FRAMES: u32 = 512;
-
-/// Holds the latest error reported by either stream.
+/// Holds the latest error that stopped either stream.
 #[derive(Default)]
 struct StreamErrors(Mutex<Option<String>>);
 
@@ -26,16 +23,32 @@ impl StreamErrors {
         }
     }
 
+    /// Handles an error from a stream: glitches are only counted, because
+    /// audio keeps running and a restart would interrupt it for longer.
+    /// Glitches can be reported on the realtime thread, so they never lock.
+    fn handle(&self, err: cpal::Error, meters: &LevelMeters) {
+        match err.kind() {
+            ErrorKind::Xrun => meters.count_xrun(),
+            kind if is_fatal(kind) => self.report(err),
+            _ => {}
+        }
+    }
+
     fn take(&self) -> Option<String> {
         self.0.lock().ok()?.take()
     }
+}
+
+/// Whether a stream has to be rebuilt after this error.
+fn is_fatal(kind: ErrorKind) -> bool {
+    !matches!(kind, ErrorKind::Xrun | ErrorKind::DeviceChanged | ErrorKind::RealtimeDenied)
 }
 
 /// A running route. Audio stops when it is dropped.
 pub struct Engine {
     _input: Stream,
     _output: Stream,
-    sample_rate: u32,
+    timing: Timing,
     buffer_frames: Option<u32>,
     meters: Arc<LevelMeters>,
     errors: Arc<StreamErrors>,
@@ -48,23 +61,29 @@ impl Engine {
         let errors = Arc::new(StreamErrors::default());
 
         let (input_cb, output_cb) = callbacks(&setup, controls, &meters);
-        let input = start_input(&setup, input_cb, &errors)?;
-        let output = start_output(&setup, output_cb, &errors)?;
+        // Both callbacks measure time from here.
+        let epoch = Instant::now();
+        let input = start_input(&setup, input_cb, epoch, &errors, &meters)?;
+        let output = start_output(&setup, output_cb, epoch, &errors, &meters)?;
         output.play()?;
         input.play()?;
 
         Ok(Self {
             _input: input,
             _output: output,
-            sample_rate: setup.sample_rate,
+            timing: setup.timing,
             buffer_frames: setup.buffer_frames,
             meters,
             errors,
         })
     }
 
-    pub fn sample_rate(&self) -> u32 {
-        self.sample_rate
+    pub fn input_rate(&self) -> u32 {
+        self.timing.input_rate
+    }
+
+    pub fn output_rate(&self) -> u32 {
+        self.timing.output_rate
     }
 
     /// Hardware buffer size, if the device accepted a fixed one.
@@ -76,7 +95,7 @@ impl Engine {
         &self.meters
     }
 
-    /// Returns the last stream error, if one occurred since the last call.
+    /// Returns the last error that requires a restart, if one occurred since the last call.
     pub fn take_error(&self) -> Option<String> {
         self.errors.take()
     }
@@ -89,32 +108,67 @@ fn callbacks(
     meters: &Arc<LevelMeters>,
 ) -> (InputCallback, OutputCallback) {
     let channels = &setup.channels;
-    let capacity = setup.sample_rate as usize / 2 * channels.routed_channels;
+    let capacity = setup.timing.input_rate as usize / 2 * channels.routed_channels;
     let (producer, consumer) = rtrb::RingBuffer::<f32>::new(capacity);
-    let target_frames = TARGET_BUFFERS * setup.buffer_frames.unwrap_or(FALLBACK_BUFFER_FRAMES) as usize;
+    let clock = Arc::new(InputClock::default());
 
-    let input = InputCallback::new(producer, channels.clone(), meters.clone());
-    let output =
-        OutputCallback::new(consumer, channels.clone(), setup.sample_rate, target_frames, controls, meters.clone());
+    let input = InputCallback::new(producer, channels.clone(), clock.clone(), meters.clone());
+    let output = OutputCallback::new(consumer, channels.clone(), setup.timing.clone(), clock, controls, meters.clone());
     (input, output)
 }
 
-fn start_input(setup: &StreamSetup, mut cb: InputCallback, errors: &Arc<StreamErrors>) -> anyhow::Result<Stream> {
-    let errors = errors.clone();
+fn start_input(
+    setup: &StreamSetup,
+    mut cb: InputCallback,
+    epoch: Instant,
+    errors: &Arc<StreamErrors>,
+    meters: &Arc<LevelMeters>,
+) -> anyhow::Result<Stream> {
+    let (errors, meters) = (errors.clone(), meters.clone());
     Ok(setup.input.build_input_stream::<f32, _, _>(
         setup.input_config,
-        move |data, _| cb.process(data),
-        move |e| errors.report(e),
+        move |data, _| cb.process(data, epoch.elapsed().as_nanos() as u64),
+        move |e| errors.handle(e, &meters),
         None,
     )?)
 }
 
-fn start_output(setup: &StreamSetup, mut cb: OutputCallback, errors: &Arc<StreamErrors>) -> anyhow::Result<Stream> {
-    let errors = errors.clone();
+fn start_output(
+    setup: &StreamSetup,
+    mut cb: OutputCallback,
+    epoch: Instant,
+    errors: &Arc<StreamErrors>,
+    meters: &Arc<LevelMeters>,
+) -> anyhow::Result<Stream> {
+    let (errors, meters) = (errors.clone(), meters.clone());
     Ok(setup.output.build_output_stream::<f32, _, _>(
         setup.output_config,
-        move |data, _| cb.process(data),
-        move |e| errors.report(e),
+        move |data, _| cb.process(data, epoch.elapsed().as_nanos() as u64),
+        move |e| errors.handle(e, &meters),
         None,
     )?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn glitches_are_counted_without_requesting_a_restart() {
+        let (errors, meters) = (StreamErrors::default(), LevelMeters::default());
+        errors.handle(ErrorKind::Xrun.into(), &meters);
+        errors.handle(ErrorKind::RealtimeDenied.into(), &meters);
+        assert_eq!(errors.take(), None);
+        assert_eq!(meters.take().xruns, 1);
+    }
+
+    #[test]
+    fn lost_streams_request_a_restart() {
+        let (errors, meters) = (StreamErrors::default(), LevelMeters::default());
+        for kind in [ErrorKind::DeviceNotAvailable, ErrorKind::StreamInvalidated] {
+            errors.handle(kind.into(), &meters);
+            assert!(errors.take().is_some());
+        }
+        assert_eq!(meters.take().xruns, 0);
+    }
 }

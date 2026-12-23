@@ -12,7 +12,9 @@ use objc2_app_kit::{
     NSApplication, NSControlStateValueOff, NSControlStateValueOn, NSImage, NSMenu, NSMenuItem, NSScreen, NSStatusBar,
     NSStatusItem, NSVariableStatusItemLength,
 };
-use objc2_foundation::{NSObject, NSObjectProtocol, NSPoint, NSRect, NSString, NSTimer, ns_string};
+use objc2_foundation::{
+    NSObject, NSObjectProtocol, NSPoint, NSRect, NSRunLoop, NSRunLoopCommonModes, NSString, NSTimer, ns_string,
+};
 
 use super::dev::{self, DevOptions, SNAPSHOT_AFTER_TICKS};
 use super::dismiss::DismissMonitors;
@@ -70,14 +72,16 @@ define_class!(
 
         #[unsafe(method(selectInput:))]
         fn select_input(&self, sender: &NSMenuItem) {
-            let index = sender.tag() as usize;
-            self.update(|s| s.select_input(index), true);
+            if let Some(id) = device_id(sender) {
+                self.update(|s| s.select_input(&id), true);
+            }
         }
 
         #[unsafe(method(selectOutput:))]
         fn select_output(&self, sender: &NSMenuItem) {
-            let index = sender.tag() as usize;
-            self.update(|s| s.select_output(index), true);
+            if let Some(id) = device_id(sender) {
+                self.update(|s| s.select_output(&id), true);
+            }
         }
 
         #[unsafe(method(tick:))]
@@ -133,15 +137,18 @@ impl Controller {
         self.refresh_icon();
     }
 
+    /// Runs the timer in the common modes, so meters and recovery keep going
+    /// while the slider is dragged or a menu is open.
     fn start_timer(&self) {
         unsafe {
-            NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
+            let timer = NSTimer::timerWithTimeInterval_target_selector_userInfo_repeats(
                 TICK_SECONDS,
                 self.target(),
                 sel!(tick:),
                 None,
                 true,
             );
+            NSRunLoop::currentRunLoop().addTimer_forMode(&timer, NSRunLoopCommonModes);
         }
     }
 
@@ -166,6 +173,9 @@ impl Controller {
     fn open(&self) {
         self.ivars().state.borrow_mut().refresh_devices();
         self.sync();
+        // Peaks have piled up since the panel was last open.
+        self.ivars().state.borrow().take_meters();
+        self.panel().reset_levels();
         let (anchor, screen) = self.status_item_frame();
         self.window().show_below(anchor, screen);
         self.ivars().was_active.set(false);
@@ -367,14 +377,15 @@ enum Direction {
 }
 
 /// A menu of the devices with channels in `direction`, the selected one
-/// checked. Item tags index into `state.devices`.
+/// checked. Items carry the device id, because the device list can change
+/// while the menu is open.
 fn device_menu(mtm: MainThreadMarker, state: &State, direction: Direction, target: &AnyObject) -> Retained<NSMenu> {
     let (selected, action) = match direction {
         Direction::Input => (&state.config.input_device, sel!(selectInput:)),
         Direction::Output => (&state.config.output_device, sel!(selectOutput:)),
     };
     let menu = NSMenu::new(mtm);
-    for (index, device) in state.devices.iter().enumerate() {
+    for device in &state.devices {
         let (channels, title) = match direction {
             Direction::Input => (device.input_channels, format!("{}  ·  {} ch", device.name, device.input_channels)),
             Direction::Output => (device.output_channels, device.name.clone()),
@@ -390,13 +401,20 @@ fn device_menu(mtm: MainThreadMarker, state: &State, direction: Direction, targe
                 ns_string!(""),
             )
         };
-        unsafe { item.setTarget(Some(target)) };
-        item.setTag(index as isize);
+        unsafe {
+            item.setTarget(Some(target));
+            item.setRepresentedObject(Some(&NSString::from_str(&device.id)));
+        }
         let checked = selected.as_deref() == Some(device.id.as_str());
         item.setState(if checked { NSControlStateValueOn } else { NSControlStateValueOff });
         menu.addItem(&item);
     }
     menu
+}
+
+/// The device id carried by an item of [`device_menu`].
+fn device_id(item: &NSMenuItem) -> Option<String> {
+    Some(item.representedObject()?.downcast_ref::<NSString>()?.to_string())
 }
 
 /// What the panel should show for `state`.

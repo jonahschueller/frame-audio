@@ -81,11 +81,12 @@ fn route(args: &RouteArgs) -> anyhow::Result<()> {
     let controls = MixControls::new(args.volume_db, !args.no_limiter, Config::default().limiter_ceiling_db);
     let engine = Engine::start(&host, &spec, controls)?;
     println!(
-        "{} [{}] -> {} at {} Hz, buffer {:?}, volume {} dB, limiter {}",
+        "{} [{}] -> {} at {} -> {} Hz, buffer {:?}, volume {} dB, limiter {}",
         input.name,
         devices::channel_label(&spec.input_channels),
         output.name,
-        engine.sample_rate(),
+        engine.input_rate(),
+        engine.output_rate(),
         engine.buffer_frames(),
         args.volume_db,
         if args.no_limiter { "off" } else { "on" },
@@ -119,11 +120,12 @@ fn print_meters(engine: &Engine, duration: Option<Duration>) -> anyhow::Result<(
 fn format_meters(m: &MeterReading) -> String {
     let dbfs = |peak: f32| gain_to_db(peak).max(-99.0);
     format!(
-        "in {:>6.1} dBFS  out {:>6.1} dBFS  GR {:>5.1} dB  underruns {}  overruns {}",
+        "in {:>6.1} dBFS  out {:>6.1} dBFS  GR {:>5.1} dB  underruns {}  overruns {}  xruns {}",
         dbfs(m.input_peak),
         dbfs(m.output_peaks[0].max(m.output_peaks[1])),
         m.limiter_reduction_db,
         m.underruns,
         m.overruns,
+        m.xruns,
     )
 }
