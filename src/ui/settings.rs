@@ -1,19 +1,20 @@
 //! The settings window: cards of setting rows in the panel's style, with
-//! native controls (a switch and a pop-up button) on the right.
+//! native controls (a checkbox, a switch and buttons) on the right.
 
-use std::cell::{OnceCell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::rc::Rc;
 
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSApplication, NSBackingStoreType, NSBezierPath, NSControlStateValueOff, NSControlStateValueOn, NSEvent,
+    NSApplication, NSBackingStoreType, NSBezierPath, NSButton, NSControlStateValueOff, NSControlStateValueOn, NSEvent,
     NSEventModifierFlags, NSPopUpButton, NSSwitch, NSView, NSWindow, NSWindowStyleMask,
 };
-use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
+use objc2_foundation::{NSPoint, NSRect, NSSize, NSString, ns_string};
 
 use super::theme::{self as t, Weight};
+use crate::launch_at_login::LaunchAtLogin;
 
 /// Limiter ceilings offered in the "Max output" menu, in dB.
 const CEILING_CHOICES: [f32; 4] = [-0.3, -1.0, -3.0, -6.0];
@@ -23,18 +24,34 @@ const PAD: f64 = 20.0;
 /// Room for the transparent title bar above the content.
 const TITLE_BAR_H: f64 = 32.0;
 const CARD_PAD: f64 = 12.0;
-const LIMITER_ROW_H: f64 = 52.0;
+/// From the top of a section label to its card.
+const LABEL_H: f64 = 22.0;
+const SECTION_GAP: f64 = 18.0;
+/// Height of a row with a subtitle.
+const TALL_ROW_H: f64 = 52.0;
 const CEILING_ROW_H: f64 = 44.0;
 const POPUP_W: f64 = 100.0;
 
-/// What the settings show.
+/// The audio settings to show.
 #[derive(Clone, Copy, Default)]
 pub struct SettingsModel {
     pub limiter: bool,
     pub ceiling_db: f32,
 }
 
+/// What the "Launch at login" row shows.
+#[derive(Clone, Copy)]
+pub struct LaunchModel {
+    pub status: LaunchAtLogin,
+    /// The last attempt to change it failed.
+    pub failed: bool,
+}
+
 pub enum SettingsEvent {
+    /// The window got the focus, perhaps after a visit to System Settings.
+    Focused,
+    SetLaunchAtLogin(bool),
+    OpenLoginItems,
     SetLimiter(bool),
     SetCeiling(f32),
 }
@@ -43,8 +60,11 @@ type Handler = Rc<dyn Fn(SettingsEvent)>;
 
 /// Where everything goes; the view has a fixed layout.
 struct Layout {
-    section_label_y: f64,
-    card: NSRect,
+    general_label_y: f64,
+    launch_card: NSRect,
+    launch_row: NSRect,
+    limiter_label_y: f64,
+    limiter_card: NSRect,
     limiter_row: NSRect,
     divider_y: f64,
     ceiling_row: NSRect,
@@ -56,16 +76,27 @@ impl Layout {
     fn new() -> Self {
         let x = PAD + CARD_PAD;
         let w = WIDTH - 2.0 * x;
-        let section_label_y = TITLE_BAR_H + 8.0;
-        let top = section_label_y + 22.0;
-        let limiter_row = t::rect(x, top, w, LIMITER_ROW_H);
-        let divider_y = top + LIMITER_ROW_H;
+        let card = |top: f64, bottom: f64| t::rect(PAD, top, WIDTH - 2.0 * PAD, bottom - top);
+
+        let general_label_y = TITLE_BAR_H + 8.0;
+        let top = general_label_y + LABEL_H;
+        let launch_row = t::rect(x, top, w, TALL_ROW_H);
+        let bottom = top + TALL_ROW_H;
+        let launch_card = card(top, bottom);
+
+        let limiter_label_y = bottom + SECTION_GAP;
+        let top = limiter_label_y + LABEL_H;
+        let limiter_row = t::rect(x, top, w, TALL_ROW_H);
+        let divider_y = top + TALL_ROW_H;
         let ceiling_row = t::rect(x, divider_y, w, CEILING_ROW_H);
         let bottom = divider_y + CEILING_ROW_H;
         let version_y = bottom + 14.0;
         Self {
-            section_label_y,
-            card: t::rect(PAD, top, WIDTH - 2.0 * PAD, bottom - top),
+            general_label_y,
+            launch_card,
+            launch_row,
+            limiter_label_y,
+            limiter_card: card(top, bottom),
             limiter_row,
             divider_y,
             ceiling_row,
@@ -77,8 +108,12 @@ impl Layout {
 
 pub struct SettingsIvars {
     model: RefCell<SettingsModel>,
+    launch: Cell<LaunchModel>,
     layout: Layout,
     handler: RefCell<Option<Handler>>,
+    launch_checkbox: OnceCell<Retained<NSButton>>,
+    /// Replaces the checkbox while macOS needs the user's approval.
+    login_items_button: OnceCell<Retained<NSButton>>,
     limiter_switch: OnceCell<Retained<NSSwitch>>,
     ceiling_menu: OnceCell<Retained<NSPopUpButton>>,
 }
@@ -101,6 +136,16 @@ define_class!(
             self.draw();
         }
 
+        #[unsafe(method(launchToggled:))]
+        fn launch_toggled(&self, sender: &NSButton) {
+            self.emit(SettingsEvent::SetLaunchAtLogin(sender.state() == NSControlStateValueOn));
+        }
+
+        #[unsafe(method(openLoginItems:))]
+        fn open_login_items(&self, _sender: Option<&AnyObject>) {
+            self.emit(SettingsEvent::OpenLoginItems);
+        }
+
         #[unsafe(method(limiterSwitched:))]
         fn limiter_switched(&self, sender: &NSSwitch) {
             self.emit(SettingsEvent::SetLimiter(sender.state() == NSControlStateValueOn));
@@ -121,15 +166,39 @@ impl SettingsView {
         let frame = t::rect(0.0, 0.0, WIDTH, layout.height);
         let this = Self::alloc(mtm).set_ivars(SettingsIvars {
             model: RefCell::new(SettingsModel::default()),
+            launch: Cell::new(LaunchModel { status: LaunchAtLogin::Unavailable, failed: false }),
             layout,
             handler: RefCell::new(None),
+            launch_checkbox: OnceCell::new(),
+            login_items_button: OnceCell::new(),
             limiter_switch: OnceCell::new(),
             ceiling_menu: OnceCell::new(),
         });
         let this: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
+        this.add_launch_controls(mtm);
         this.add_limiter_switch(mtm);
         this.add_ceiling_menu(mtm);
         this
+    }
+
+    fn add_launch_controls(&self, mtm: MainThreadMarker) {
+        let row = self.ivars().layout.launch_row;
+        let target = Some(self.as_ref() as &AnyObject);
+        // The row draws the title, so the checkbox has none of its own.
+        let checkbox = unsafe {
+            NSButton::checkboxWithTitle_target_action(ns_string!(""), target, Some(sel!(launchToggled:)), mtm)
+        };
+        checkbox.setFrame(t::right_aligned(row, checkbox.fittingSize()));
+        self.addSubview(&checkbox);
+        let _ = self.ivars().launch_checkbox.set(checkbox);
+
+        let button = unsafe {
+            NSButton::buttonWithTitle_target_action(ns_string!("Open…"), target, Some(sel!(openLoginItems:)), mtm)
+        };
+        button.setFrame(t::right_aligned(row, button.fittingSize()));
+        button.setHidden(true);
+        self.addSubview(&button);
+        let _ = self.ivars().login_items_button.set(button);
     }
 
     fn add_limiter_switch(&self, mtm: MainThreadMarker) {
@@ -174,6 +243,21 @@ impl SettingsView {
         self.setNeedsDisplay(true);
     }
 
+    fn set_launch(&self, launch: LaunchModel) {
+        let needs_approval = launch.status == LaunchAtLogin::NeedsApproval;
+        if let Some(checkbox) = self.ivars().launch_checkbox.get() {
+            let on = launch.status == LaunchAtLogin::On;
+            checkbox.setState(if on { NSControlStateValueOn } else { NSControlStateValueOff });
+            checkbox.setEnabled(launch.status != LaunchAtLogin::Unavailable);
+            checkbox.setHidden(needs_approval);
+        }
+        if let Some(button) = self.ivars().login_items_button.get() {
+            button.setHidden(!needs_approval);
+        }
+        self.ivars().launch.set(launch);
+        self.setNeedsDisplay(true);
+    }
+
     fn emit(&self, event: SettingsEvent) {
         let handler = self.ivars().handler.borrow().clone();
         if let Some(handler) = handler {
@@ -185,17 +269,18 @@ impl SettingsView {
         let (l, model) = (&self.ivars().layout, *self.ivars().model.borrow());
         t::background().setFill();
         NSBezierPath::fillRect(self.bounds());
-        t::text("Limiter", PAD + 2.0, l.section_label_y, &t::label());
-        t::surface_rect(l.card, 12.0);
+        t::text("General", PAD + 2.0, l.general_label_y, &t::label());
+        t::surface_rect(l.launch_card, 12.0);
+        draw_tall_row(l.launch_row, "Launch at login", launch_subtitle(self.ivars().launch.get()));
 
-        let row = l.limiter_row;
-        t::text("Limiter", row.origin.x, row.origin.y + 9.0, &t::row_title());
-        t::text("Prevents clipping at the output", row.origin.x, row.origin.y + 27.0, &t::row_subtitle());
+        t::text("Limiter", PAD + 2.0, l.limiter_label_y, &t::label());
+        t::surface_rect(l.limiter_card, 12.0);
+        draw_tall_row(l.limiter_row, "Limiter", "Prevents clipping at the output");
 
+        let row = l.ceiling_row;
         t::fill(t::rect(row.origin.x, l.divider_y, row.size.width, 1.0), 0.0, &t::ring());
 
         // "Max output" only applies while the limiter is on.
-        let row = l.ceiling_row;
         let color = if model.limiter { t::text_primary() } else { t::text_tertiary() };
         let title = t::attrs(&t::sans(13.0, Weight::Medium), &color, 0.0);
         let size = t::measure("Max output", &title);
@@ -204,6 +289,20 @@ impl SettingsView {
         let version = format!("Frame Audio {}", env!("CARGO_PKG_VERSION"));
         let version_attrs = t::attrs(&t::sans(11.0, Weight::Regular), &t::text_tertiary(), 0.0);
         t::text_center(&version, t::rect(0.0, l.version_y, WIDTH, 14.0), &version_attrs);
+    }
+}
+
+fn draw_tall_row(row: NSRect, title: &str, subtitle: &str) {
+    t::text(title, row.origin.x, row.origin.y + 9.0, &t::row_title());
+    t::text(subtitle, row.origin.x, row.origin.y + 27.0, &t::row_subtitle());
+}
+
+fn launch_subtitle(launch: LaunchModel) -> &'static str {
+    match launch.status {
+        LaunchAtLogin::Unavailable => "Only available in the bundled app",
+        LaunchAtLogin::NeedsApproval => "Allow it in System Settings first",
+        _ if launch.failed => "macOS couldn’t change this setting",
+        LaunchAtLogin::Off | LaunchAtLogin::On => "Resumes monitoring if it was on",
     }
 }
 
@@ -222,6 +321,14 @@ define_class!(
     struct ClosableWindow;
 
     impl ClosableWindow {
+        #[unsafe(method(becomeKeyWindow))]
+        fn become_key_window(&self) {
+            let _: () = unsafe { msg_send![super(self), becomeKeyWindow] };
+            if let Some(view) = self.contentView().and_then(|v| v.downcast::<SettingsView>().ok()) {
+                view.emit(SettingsEvent::Focused);
+            }
+        }
+
         /// Esc.
         #[unsafe(method(cancelOperation:))]
         fn cancel_operation(&self, _sender: Option<&AnyObject>) {
@@ -276,6 +383,10 @@ impl SettingsWindow {
 
     pub fn set_model(&self, model: SettingsModel) {
         self.view.set_model(model);
+    }
+
+    pub fn set_launch(&self, launch: LaunchModel) {
+        self.view.set_launch(launch);
     }
 
     pub fn view(&self) -> &NSView {

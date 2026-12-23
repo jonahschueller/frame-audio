@@ -38,7 +38,7 @@ cp -R "target/release/Frame Audio.app" /Applications/
 
 Open **Frame Audio** from Applications. When it asks for microphone access, allow it: macOS needs that permission before any app can read an audio input.
 
-To start Frame Audio when you log in, add it under **System Settings → General → Login Items**.
+To start Frame Audio when you log in, open its settings with the gear in the panel and turn on **Launch at login**. If monitoring was on when you last used it, it resumes by itself.
 
 ## Use
 
@@ -47,7 +47,7 @@ To start Frame Audio when you log in, add it under **System Settings → General
 3. Choose an **Output** device.
 4. Press **Monitor**. The button changes to **Live** while audio is flowing. Hover over it and click to stop.
 
-The panel shows the signal chain from source to output. Drag or scroll over the level to change the volume. The gear next to **Quit** opens the settings, where you can switch the limiter off (which takes it out of the chain) or change its maximum output level.
+The panel shows the signal chain from source to output. Drag or scroll over the level to change the volume. The gear next to **Quit** opens the settings, where you can make the app launch at login, switch the limiter off (which takes it out of the chain) or change its maximum output level.
 
 ## Good to know
 

@@ -19,8 +19,9 @@ use objc2_foundation::{
 use super::dev::{self, DevOptions, SNAPSHOT_AFTER_TICKS};
 use super::dismiss::DismissMonitors;
 use super::panel::{Event, Model, PanelView};
-use super::settings::{SettingsEvent, SettingsModel, SettingsWindow};
+use super::settings::{LaunchModel, SettingsEvent, SettingsModel, SettingsWindow};
 use super::window::PanelWindow;
+use crate::launch_at_login::LaunchAtLogin;
 use crate::state::State;
 
 const TICK_SECONDS: f64 = 1.0 / 30.0;
@@ -255,13 +256,30 @@ impl Controller {
             })
         });
         settings.set_model(settings_model(&self.ivars().state.borrow()));
+        self.refresh_launch_at_login(false);
         settings.show();
     }
 
     fn handle_settings(&self, event: SettingsEvent) {
         match event {
+            SettingsEvent::Focused => self.refresh_launch_at_login(false),
+            SettingsEvent::SetLaunchAtLogin(on) => {
+                let result = LaunchAtLogin::set(on);
+                if let Err(e) = &result {
+                    eprintln!("changing launch at login failed: {e:#}");
+                }
+                self.refresh_launch_at_login(result.is_err());
+            }
+            SettingsEvent::OpenLoginItems => LaunchAtLogin::open_system_settings(),
             SettingsEvent::SetLimiter(on) => self.update(|s| s.set_limiter(on), false),
             SettingsEvent::SetCeiling(db) => self.update(|s| s.set_limiter_ceiling_db(db), false),
+        }
+    }
+
+    /// Shows what macOS currently has for "Launch at login".
+    fn refresh_launch_at_login(&self, failed: bool) {
+        if let Some(settings) = self.ivars().settings.get() {
+            settings.set_launch(LaunchModel { status: LaunchAtLogin::current(), failed });
         }
     }
 
